@@ -1,0 +1,40 @@
+# 周线引擎部署(43.134.123.53)— 独立 compose 项目,不碰现有容器栈
+# (personal-agent / litellm / person-tracker / telegram-mcp / gateway-caddy)
+#
+# 启动:docker compose -f deploy/docker-compose.yml -p stockinv up -d
+# 验证:curl 127.0.0.1:8100/api/health
+#
+# 资源画像(周线模式,实测):常驻 ~1.2G,refresh 峰值 ~2G;
+# mem_limit 2.5G + 宿主 swap 兜底,绝不挤占现有服务。
+
+services:
+  backend:
+    image: stockinv-backend:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    container_name: stockinv-backend
+    restart: unless-stopped
+    ports:
+      # 仅绑定回环,外部访问方式(安全组放行 / ssh 隧道)由运维决定
+      - "127.0.0.1:8100:8000"
+    environment:
+      # ---- 周线引擎模式(feat/weekly-engine)----
+      DSA_BUNDLE_GRANULARITY: "weekly"
+      DSA_BUNDLE_FLOAT32: "1"
+      DSA_DUCKDB_MEMORY_LIMIT: "1GB"
+      # 周线 bundle 全历史常驻 ~1.1G(fp32),如需再压可设 DSA_BUNDLE_START_DATE
+      # ---- 调度/存储 ----
+      DSA_PORTFOLIO_DB: /app/data/portfolio.db
+      TZ: Asia/Shanghai
+    volumes:
+      - ../data:/app/data
+      - ../logs:/app/logs
+    mem_limit: 2.5g
+    memswap_limit: 3.5g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=10)"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 180s

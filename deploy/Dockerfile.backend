@@ -1,0 +1,25 @@
+# 周线引擎部署镜像(43.134.123.53,2C/3.6G 低内存机器)
+# 构建:docker build -f deploy/Dockerfile.backend -t stockinv-backend .
+FROM python:3.10-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2
+
+WORKDIR /app
+
+# 依赖分层(代码变更不重装依赖)
+COPY backend/requirements.txt deploy/requirements-server.txt ./tmp-deps/
+RUN pip install --no-cache-dir -r tmp-deps/requirements-server.txt \
+    && rm -rf tmp-deps
+
+COPY backend ./backend
+COPY scripts ./scripts
+
+# baostock 数据目录(登录缓存)
+ENV BAOSTOCK_HOME=/app/data/baostock
+
+EXPOSE 8000
+
+# 单 worker 铁律(deployment.md):APScheduler + SQLite 不可多进程
+CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

@@ -113,3 +113,31 @@ def health_check():
     integrity = read_integrity_violations(limit=10)
     status = "degraded" if integrity["recent_24h"] > 0 else "ok"
     return {"status": status, "data_integrity": integrity}
+
+
+# ---------- 前端静态托管(生产部署;dist 不存在时本段为 no-op)----------
+# API 路由已在上方注册,优先匹配;mount + SPA catch-all 兜住 /backtest 等
+# 前端路由的刷新请求(返回 index.html,由 react-router 接管)。
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from config import BASE_DIR
+
+_FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
+if _FRONTEND_DIST.exists():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=_FRONTEND_DIST / "assets"),
+        name="frontend-assets",
+    )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_fallback(full_path: str):
+        candidate = _FRONTEND_DIST / full_path
+        if (
+            full_path
+            and candidate.is_file()
+            and candidate.resolve().is_relative_to(_FRONTEND_DIST.resolve())
+        ):
+            return FileResponse(candidate)
+        return FileResponse(_FRONTEND_DIST / "index.html")
