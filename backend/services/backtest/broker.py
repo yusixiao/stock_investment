@@ -19,9 +19,19 @@ class Broker:
         initial_capital: float = 1_000_000,
         commission_rate: float = 0.0003,
         slippage: float = 0.002,
+        fill_price_mode: str = "mid",
+        limit_check: bool = True,
     ):
+        """fill_price_mode: "mid" = (open+close)/2 日内均价(日线模式默认);
+        "close" = bar 收盘价(周线模式:周 bar 的 open 是周一开盘,与收盘
+        相距一周,(open+close)/2 无物理意义)。
+        limit_check: 涨跌停一字板拒单检查;周线模式下关闭(周涨跌幅与
+        ±10% 日限制无法对应,检查只会误拦成交)。
+        """
         self.commission_rate = commission_rate
         self.slippage = slippage
+        self.fill_price_mode = fill_price_mode
+        self.limit_check = limit_check
         self.portfolio = Portfolio(initial_capital)
         self.pending_orders: list[Order] = []
         self.all_trades: list[dict] = []
@@ -67,11 +77,15 @@ class Broker:
             logger.debug("订单被拒: %s volume=0 (停牌/无成交)", order.symbol)
             return None
 
-        # 成交价取开盘价和收盘价的中间价，模拟日内均价成交
-        mid_price = (bar["open"] + bar["close"]) / 2
+        # 成交价:日线模式取开盘价和收盘价的中间价,模拟日内均价成交;
+        # 周线模式取收盘价(见 __init__ docstring)
+        if self.fill_price_mode == "close":
+            fill_base = bar["close"]
+        else:
+            fill_base = (bar["open"] + bar["close"]) / 2
 
         # 涨跌停判断：当日最高=最低=涨停/跌停价，视为一字板无法成交
-        if prev_close is not None:
+        if self.limit_check and prev_close is not None:
             limit_up = round(prev_close * 1.1, 2)
             limit_down = round(prev_close * 0.9, 2)
             is_limit_up = bar["low"] == bar["high"] == limit_up
@@ -84,7 +98,7 @@ class Broker:
                 return None
 
         if order.direction == "buy":
-            fill_price = mid_price * (1 + self.slippage)
+            fill_price = fill_base * (1 + self.slippage)
             shares = (order.shares // 100) * 100
             if shares <= 0:
                 return None
@@ -158,7 +172,7 @@ class Broker:
             sell_shares = min(order.shares, pos["shares"])
             if sell_shares <= 0:
                 return None
-            fill_price = mid_price * (1 - self.slippage)
+            fill_price = fill_base * (1 - self.slippage)
             commission = max(sell_shares * fill_price * self.commission_rate, 5.0)
             tax = sell_shares * fill_price * 0.001
             self.portfolio.sell(order.symbol, sell_shares, fill_price, commission, tax)

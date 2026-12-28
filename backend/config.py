@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import os
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 # 业务数据唯一来源:data/market/{A,HK,US}/{daily,adjust_factor,dividend,financial/...}
@@ -21,3 +23,8 @@ LOG_RETENTION_DAYS = 90
 
 SCHEDULER_HOUR = 15
 SCHEDULER_MINUTE = 30
+
+# 回测数据粒度(feat/weekly-engine):weekly 模式下 bundle 以物化周线
+# (data/market/{market}/weekly/)为底座,引擎时间轴为每周最后交易日,
+# Broker 成交价取周五收盘、涨跌停检查关闭;daily 模式保持现状(默认)。
+BUNDLE_GRANULARITY = os.getenv("DSA_BUNDLE_GRANULARITY", "daily").lower()

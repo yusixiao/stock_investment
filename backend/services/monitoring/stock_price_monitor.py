@@ -33,13 +33,23 @@ def evaluate_stock_price_monitors(
     date.fromisoformat(as_of_date)
     owns_connection = connection is None
     conn = connection or _get_connection()
+
+    market_filter = {market.upper() for market in markets} if markets is not None else None
+    repo = MonitoringRepository(conn)
+    # 懒构造:先查监控数量,没有注册监控时不建 DuckDB 视图(全量视图构造
+    # 在大库上要数十秒 CPU,空跑是纯浪费——2026-12-28 refresh 链路卡死根因)。
+    active = [
+        m for m in repo.list_stock_monitors()
+        if m.state != "paused"
+        and (market_filter is None or m.market.upper() in market_filter)
+    ]
+    if not active:
+        return 0
     if store is None:
         from services.market_data.duckdb_store import get_store
 
         store = get_store()
 
-    market_filter = {market.upper() for market in markets} if markets is not None else None
-    repo = MonitoringRepository(conn)
     event_count = 0
     try:
         by_market: dict[str, list] = {}

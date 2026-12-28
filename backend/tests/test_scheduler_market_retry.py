@@ -130,8 +130,8 @@ def test_main_and_retry_use_same_refresh_contract(monkeypatch, tmp_path):
     sched._market_update_job()
     sched._market_retry_job(["A"], attempt=1)
 
-    assert calls[0]["refresh_before_cache"] is sched._refresh_circulating_shares
-    assert calls[1]["refresh_before_cache"] is sched._refresh_circulating_shares
+    assert calls[0]["refresh_before_cache"] is sched._precache_refresh
+    assert calls[1]["refresh_before_cache"] is sched._precache_refresh
     assert calls[0]["on_complete"] is calls[1]["on_complete"]
 
 

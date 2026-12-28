@@ -303,15 +303,27 @@ def run_due_strategy_monitors(
     owned_connection = connection is None
     if connection is None:
         connection = get_monitoring_connection()
+
+    repo = MonitoringRepository(connection)
+    monitors = repo.list_strategy_monitors()
+    # 懒构造:没有注册监控时不建 DuckDB 视图(全量视图构造要数十秒 CPU,
+    # 2026-12-28 refresh 完成回调空跑卡死根因)。
+    candidates = [
+        m for m in monitors
+        if markets is None or m.market in markets
+    ]
+    if not candidates:
+        if owned_connection:
+            connection.close()
+        return 0
     if store is None:
         from services.market_data.duckdb_store import DuckDBStore
 
         store = DuckDBStore()
 
-    repo = MonitoringRepository(connection)
     claimed = 0
     try:
-        for monitor in repo.list_strategy_monitors():
+        for monitor in candidates:
             if markets is not None and monitor.market not in markets:
                 continue
             monitor = _recover_overdue_schedule(repo, monitor, as_of_date, store)

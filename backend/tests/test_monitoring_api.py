@@ -171,16 +171,24 @@ def test_invalid_strategy_update_is_rejected_without_partial_write(client, tmp_p
 
 def test_strategy_monitor_defaults_next_run_date_from_trading_calendar(client):
     http, _ = client
+    # 日历相对今天动态生成:写死的历史日期会随时间流逝而失效
+    # (candidates = dates > today,固定过去日期恒为空 → next_run_date=None)。
+    from datetime import date, timedelta
+
+    today = date.today()
+    calendar = [
+        (today - timedelta(days=1)).isoformat(),
+        (today + timedelta(days=1)).isoformat(),
+        (today + timedelta(days=2)).isoformat(),
+    ]
     with patch("routers.monitoring.get_monitoring_store") as get_store:
-        get_store.return_value.get_trading_dates.return_value = [
-            "2026-08-21", "2026-08-24", "2026-08-25"
-        ]
+        get_store.return_value.get_trading_dates.return_value = calendar
         response = http.post(
             "/api/v1/monitoring/strategy-monitors",
             json=strategy_payload(next_run_date=None),
         )
     assert response.status_code == 201
-    assert response.json()["next_run_date"] == "2026-08-24"
+    assert response.json()["next_run_date"] == calendar[1]
 
 
 def test_stock_monitor_patch_forbids_unknown_fields(client):

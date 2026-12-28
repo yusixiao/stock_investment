@@ -21,11 +21,11 @@ import copy
 from services.backtest.analyzer import compute_metrics, pair_round_trips
 from services.backtest.broker import Broker
 from services.backtest.context import Context, ScreenContext
-from services.backtest.data_snapshot import BacktestDataSnapshot
 from services.backtest.date_utils import format_match_date
 from services.backtest.decision_log import DecisionLogSink
 from services.backtest.market_data import MarketData
 from services.backtest.strategy_base import Strategy
+from config import BUNDLE_GRANULARITY
 
 
 class BacktestEngine:
@@ -77,6 +77,11 @@ class BacktestEngine:
             for k, v in strategy.settings.items()
             if k in broker_params and k != "self"
         }
+        # 周线模式(数据底座 = 物化周线):成交价改周五收盘、关闭涨跌停检查。
+        # setdefault:策略 settings 显式配置的同名参数优先。
+        if BUNDLE_GRANULARITY == "weekly":
+            broker_kwargs.setdefault("fill_price_mode", "close")
+            broker_kwargs.setdefault("limit_check", False)
         self._broker = Broker(**broker_kwargs)
         self._initial_capital = broker_kwargs.get("initial_capital", 1_000_000)
 

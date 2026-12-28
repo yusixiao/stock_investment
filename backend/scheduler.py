@@ -99,6 +99,60 @@ def _refresh_circulating_shares(_markets):
     logging.getLogger(__name__).info("circulating_shares refreshed: %s", result)
 
 
+def _refresh_weekly_parquet(markets):
+    """周线引擎模式下,日线更新后重建物化周线(每市场 ~60s,A 股专用)。
+
+    非 weekly 模式是 no-op(weekly 由 data_cache 加载时从日线现算,无需物化)。
+    """
+    import logging
+
+    from config import BUNDLE_GRANULARITY
+
+    if BUNDLE_GRANULARITY != "weekly":
+        return
+    from services.market_data.updaters.weekly_builder import build_weekly
+
+    log = logging.getLogger(__name__)
+    for market in markets:
+        if market != "A":
+            continue  # 周线仅物化 A 股(低内存部署不含 HK/US)
+        try:
+            result = build_weekly(market)
+            log.info("weekly parquet rebuild: market=%s %s", market, result)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("weekly parquet rebuild failed market=%s: %s", market, exc)
+
+
+def _refresh_financial_lite(markets):
+    """轻量模式(DSA_BUNDLE_START_DATE)下,财务 raw 更新后重建投影单文件。
+
+    raw 200 列 glob 视图在轻量模式不建,utils SQL 依赖 financial_lite;
+    A 股专用(HK/US 财务不在低内存部署范围)。非轻量模式 no-op。
+    """
+    import logging
+    import os as _os
+
+    if not _os.getenv("DSA_BUNDLE_START_DATE"):
+        return
+    if "A" not in [m.upper() for m in markets]:
+        return
+    from services.market_data.updaters.financial_lite_builder import build_financial_lite
+
+    log = logging.getLogger(__name__)
+    try:
+        results = build_financial_lite("A")
+        log.info("financial_lite rebuild: %s", results)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("financial_lite rebuild failed: %s", exc)
+
+
+def _precache_refresh(markets):
+    """refresh_before_cache 组合钩子:流通股快照 → 周线物化 → 财务投影。"""
+    _refresh_circulating_shares(markets)
+    _refresh_weekly_parquet(markets)
+    _refresh_financial_lite(markets)
+
+
 def _schedule_market_retry(markets, attempt):
     """为熔断早停的市场安排一次性延迟重跑(APScheduler date 触发)。"""
     import logging
@@ -133,7 +187,7 @@ def _market_retry_job(markets, attempt):
     try:
         runner = _make_refresh_runner(
             update_market=mu.update_single_market,
-            refresh_before_cache=_refresh_circulating_shares,
+            refresh_before_cache=_precache_refresh,
             auto_start=False,
             on_complete=_on_market_refresh_complete,
         )
@@ -146,26 +200,38 @@ def _market_retry_job(markets, attempt):
 
 
 def _market_update_job():
-    """每日增量更新三市场 K线数据;完成后失效 data_cache 并触发后台重建,
+    """每日增量更新市场 K线数据;完成后失效 data_cache 并触发后台重建,
     让回测/雷达页 6:30 之后立刻能用最新数据(含预算指标)。
 
-    若某市场因数据源故障被熔断早停(result.aborted),安排限次延迟重跑。"""
+    若某市场因数据源故障被熔断早停(result.aborted),安排限次延迟重跑。
+    周线引擎模式(低内存部署)仅物化 A 股 → 只更新 A(HK/US 无本地数据)。"""
     import logging
 
     logger = logging.getLogger(__name__)
     logger.info("Scheduled market update started")
+    from config import BUNDLE_GRANULARITY
     from services.market_data.refresh_state import RefreshAlreadyRunning
     from services.market_data.updaters import market_updater as mu
 
+    markets = ["A"] if BUNDLE_GRANULARITY == "weekly" else ["A", "HK", "US"]
     try:
-        runner = _make_refresh_runner(
-            update_markets=lambda: mu.update_all_markets(parallel=True),
-            refresh_before_cache=_refresh_circulating_shares,
+        # daily 模式沿用 update_markets(并行三市场,mock/测试面不变);
+        # weekly 模式只更新 A,走 update_market 串行路径(runner 内逐市场)。
+        common = dict(
+            refresh_before_cache=_precache_refresh,
             auto_start=False,
             on_complete=_on_market_refresh_complete,
         )
+        if BUNDLE_GRANULARITY == "weekly":
+            runner = _make_refresh_runner(
+                update_market=mu.update_single_market, **common
+            )
+        else:
+            runner = _make_refresh_runner(
+                update_markets=lambda: mu.update_all_markets(parallel=True), **common
+            )
         record = runner.start("scheduler")
-        runner.run(record.refresh_id, ["A", "HK", "US"])
+        runner.run(record.refresh_id, markets)
     except RefreshAlreadyRunning as exc:
         logger.warning(
             "Scheduled market refresh skipped; active refresh=%s", exc.refresh_id

@@ -29,7 +29,7 @@ import numpy as np
 import pandas as pd
 
 from services.backtest.indicators import compute_indicators
-from services.market_data.duckdb_store import LIGHTWEIGHT_MODE, get_store
+from services.market_data.duckdb_store import get_store
 from services.market_data.stock_data import aggregate_kline
 
 logger = logging.getLogger(__name__)
@@ -47,6 +47,12 @@ SUPPORTED_MARKETS = ("A", "HK", "US")
 BUNDLE_START_DATE = os.getenv("DSA_BUNDLE_START_DATE") or None
 BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
 BUNDLE_SKIP_HKUS = os.getenv("DSA_BUNDLE_SKIP_HKUS", "0") == "1"
+
+# 周线引擎模式(feat/weekly-engine):bundle 底座 = 物化周线
+# (data/market/{market}/weekly/),stock_data 即周线,引擎时间轴为周五序列。
+from config import BUNDLE_GRANULARITY as _BUNDLE_GRANULARITY  # noqa: E402
+
+WEEKLY_MODE = _BUNDLE_GRANULARITY == "weekly"
 
 # 分批加载批大小(仅 DSA_BUNDLE_START_DATE 启用时走分批路径)
 _BULK_BATCH_SIZE = 500
@@ -162,6 +168,37 @@ _lock = threading.Lock()
 # ---------- 内部加载逻辑 ----------
 
 
+def _load_stock_data_weekly() -> dict[str, pd.DataFrame]:
+    """周线模式:直接逐文件读物化周线(data/market/{market}/weekly/)。
+
+    周线文件本就是 qfq 口径(weekly_builder 先 qfq 后聚合),无需再过
+    DuckDB ASOF;5524 文件逐文件 read_parquet 峰值极低。fp32/START_DATE
+    同样适用(周线 date 即每周最后交易日)。
+    """
+    from services.market_data.updaters.weekly_builder import weekly_dir
+
+    out: dict[str, pd.DataFrame] = {}
+    d = weekly_dir("A")
+    if not d.exists():
+        raise RuntimeError(
+            f"weekly bundle mode requires {d} — run scripts/build_weekly_parquet.py first"
+        )
+    for f in sorted(d.glob("*.parquet")):
+        df = pd.read_parquet(f)
+        if BUNDLE_START_DATE:
+            df = df[df["date"] >= BUNDLE_START_DATE].copy()
+            if df.empty:
+                continue
+        if BUNDLE_FLOAT32:
+            df = _downcast_float_columns(df, _FLOAT32_COLUMNS)
+        out[f.stem] = df.sort_values("date").reset_index(drop=True)
+    logger.info(
+        "_load_stock_data_weekly: %d symbols (start=%s fp32=%s)",
+        len(out), BUNDLE_START_DATE, BUNDLE_FLOAT32,
+    )
+    return out
+
+
 def _load_stock_data_full(market: str) -> dict[str, pd.DataFrame]:
     """全市场拉取前复权 K 线。低内存部署(DSA_BUNDLE_START_DATE)时:
     - SQL 层裁历史(避免全量读入再裁的 2× 峰值)
@@ -211,6 +248,39 @@ def _load_valuation(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
         return {}
 
 
+def _sample_valuation_weekly(
+    valuation: dict[str, pd.DataFrame], stock_data: dict[str, pd.DataFrame]
+) -> dict[str, pd.DataFrame]:
+    """周线模式估值降采样:按每只股的周线日期(as-of 向后回退)采样日级估值。
+
+    周五收盘 screen 查估值必须命中;月度调仓日不在周五序列(engine 时间轴
+    只有周五),screen 实际发生在月初第一个周五,as-of 回退语义一致。
+    输出行数 ≈ 日级 1/5,fp32 后 ~0.2G(原 0.9G)。
+    """
+    out: dict[str, pd.DataFrame] = {}
+    for sym, w_df in stock_data.items():
+        v = valuation.get(sym)
+        if v is None or v.empty:
+            continue
+        # merge_asof 的 on 列不支持 object 字符串,转 datetime 合并后转回 str
+        dates = pd.DataFrame({"_dt": pd.to_datetime(w_df["date"])})
+        vv = v.copy()
+        vv["_dt"] = pd.to_datetime(vv["date"])
+        sampled = pd.merge_asof(
+            dates.sort_values("_dt"),
+            vv.sort_values("_dt"),
+            on="_dt",
+            direction="backward",
+        )
+        sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
+        sampled = sampled.drop(columns=["_dt"])
+        if BUNDLE_FLOAT32:
+            sampled = _downcast_float_columns(sampled, _VALUATION_FLOAT32_COLUMNS)
+        out[sym] = sampled.reset_index(drop=True)
+    logger.info("_sample_valuation_weekly: %d symbols", len(out))
+    return out
+
+
 def _load_dividend(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     """分红事件(English schema:date / cash_dividend / stocks_ps / record_date / pay_date)。"""
     try:
@@ -231,13 +301,9 @@ def _load_financial(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     轻量模式(不建财务大视图)时改走逐文件 pandas 读路径。
     """
     try:
-        store = get_store()
-        if LIGHTWEIGHT_MODE:
-            out = store.query_financial_file_bulk(market, symbols, fin_type="indicator")
-        else:
-            out = store.query_periodic_report_bulk(
-                market, symbols, fin_type="indicator"
-            )
+        out = get_store().query_periodic_report_bulk(
+            market, symbols, fin_type="indicator"
+        )
         logger.info(
             "_load_financial: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -253,13 +319,9 @@ def _load_balance(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
     """
     try:
-        store = get_store()
-        if LIGHTWEIGHT_MODE:
-            out = store.query_financial_file_bulk(market, symbols, fin_type="balance")
-        else:
-            out = store.query_periodic_report_bulk(
-                market, symbols, fin_type="balance"
-            )
+        out = get_store().query_periodic_report_bulk(
+            market, symbols, fin_type="balance"
+        )
         logger.info(
             "_load_balance: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -275,13 +337,9 @@ def _load_cashflow(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
     """
     try:
-        store = get_store()
-        if LIGHTWEIGHT_MODE:
-            out = store.query_financial_file_bulk(market, symbols, fin_type="cashflow")
-        else:
-            out = store.query_periodic_report_bulk(
-                market, symbols, fin_type="cashflow"
-            )
+        out = get_store().query_periodic_report_bulk(
+            market, symbols, fin_type="cashflow"
+        )
         logger.info(
             "_load_cashflow: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -297,11 +355,7 @@ def _load_income(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
     """
     try:
-        store = get_store()
-        if LIGHTWEIGHT_MODE:
-            out = store.query_financial_file_bulk(market, symbols, fin_type="income")
-        else:
-            out = store.query_periodic_report_bulk(market, symbols, fin_type="income")
+        out = get_store().query_periodic_report_bulk(market, symbols, fin_type="income")
         logger.info(
             "_load_income: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -318,6 +372,10 @@ def _aggregate_and_compute(
 
     daily 入参按股票逐项转换为带指标的日线;weekly/monthly 由同一项 daily
     经 ``aggregate_kline`` 聚合后再调一次 compute_indicators。
+
+    周线模式(WEEKLY_MODE):daily 入参实际是物化周线(已带/将补指标);
+    weekly_data 与 stock_data 是同一 dict(引用复用,零复制),monthly 由
+    周线二次聚合(周 date=周最后交易日,按自然月 groupby 语义一致)。
     """
     weekly: dict[str, pd.DataFrame] = {}
     monthly: dict[str, pd.DataFrame] = {}
@@ -337,6 +395,17 @@ def _aggregate_and_compute(
 
         # weekly/monthly:从原始 daily(无指标列)聚合,再追加指标列。
         # aggregate_kline 用 OHLCV 聚合,指标列对其无意义,所以用未加指标的 d。
+        if WEEKLY_MODE:
+            # 周线模式:weekly 与 stock_data 同一内容(引用即可);
+            # monthly 由周线聚合(周 OHLCV 求和/极值,与日线聚合口径一致)。
+            weekly[sym] = daily_with_indicators[sym]
+            m = aggregate_kline(d, period="monthly")
+            if m is not None and not m.empty:
+                m = m.sort_values("date").reset_index(drop=True)
+                monthly[sym] = compute_indicators(m)
+            progress.current += 1
+            continue
+
         w = aggregate_kline(d, period="weekly")
         if w is not None and not w.empty:
             w = w.sort_values("date").reset_index(drop=True)
@@ -378,10 +447,11 @@ def _load_market_blocking(
 
     try:
         t0 = time.time()
-        stock_data_raw = _load_stock_data_full(market)
-        if BUNDLE_START_DATE or BUNDLE_FLOAT32:
+        stock_data_raw = _load_stock_data_weekly() if WEEKLY_MODE else _load_stock_data_full(market)
+        if BUNDLE_START_DATE and not WEEKLY_MODE:
             # 低内存部署:裁历史 + 降精度。在聚合前裁 daily,
             # weekly/monthly 与指标窗口都从裁剪后数据预热(见 _trim_bundle_dataframe)。
+            # (周线模式已在 _load_stock_data_weekly 内裁剪,且 fp32 已就地降)
             trimmed = {}
             for sym, df in stock_data_raw.items():
                 t = _trim_bundle_dataframe(df)
@@ -425,7 +495,10 @@ def _load_market_blocking(
         # DuckDB 单连接不支持并发查询(会触发 "result closed"),串行执行。
         t2 = time.time()
         valuation_data = _load_valuation(market, symbols)
-        if (BUNDLE_START_DATE or BUNDLE_FLOAT32) and valuation_data:
+        if WEEKLY_MODE and valuation_data:
+            valuation_data = _sample_valuation_weekly(valuation_data, stock_data)
+            gc.collect()
+        if (BUNDLE_START_DATE or BUNDLE_FLOAT32) and not WEEKLY_MODE and valuation_data:
             valuation_data = {
                 sym: t
                 for sym, df in valuation_data.items()
@@ -508,6 +581,14 @@ def load_market_async(
     market = market.upper()
     if market not in SUPPORTED_MARKETS:
         raise ValueError(f"Unsupported market: {market}")
+    if WEEKLY_MODE and market != "A":
+        # 周线模式仅物化了 A 股周线(refresh 端也 skip HK/US cache);
+        # 显式报错,避免静默落到日线路径吃爆内存。
+        p = _progress[market]
+        p.status = "failed"
+        p.error = f"weekly bundle mode supports market=A only (got {market})"
+        p.phase = "unsupported in weekly mode"
+        return _status_dict(market)
 
     with _lock:
         p = _progress[market]
