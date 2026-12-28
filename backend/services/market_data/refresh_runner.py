@@ -25,6 +25,11 @@ _SKIP_HKUS_CACHE = (
 
 
 def _cache_rebuild_skipped(market: str) -> bool:
+    # 周线引擎模式:只有 A 股物化了周线,HK/US 强制跳过(数据源更新照常)
+    from services.backtest.data_cache import WEEKLY_MODE
+
+    if WEEKLY_MODE and market in ("HK", "US"):
+        return True
     return _SKIP_HKUS_CACHE and market in ("HK", "US")
 
 
