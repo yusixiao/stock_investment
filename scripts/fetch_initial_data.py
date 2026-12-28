@@ -59,16 +59,17 @@ def main():
 
     ok &= step("A 股日线全量(baostock)", _kline)
 
+    # 2:财务 raw(EastMoney 全量,依赖日线 code 清单)+ lite 投影
+    #    (circulating_shares 依赖 indicator 视图,必须在财务之后)
+    ok &= step("财务 4 表同步(EastMoney)", _financial)
+
     # 3:指数(周线引擎仅需 CSI300;HSI/恒科属 HK 部署范围)
     ok &= step("沪深300 指数", _index)
 
-    # 4:流通股
+    # 4:流通股(依赖 indicator 视图)
     ok &= step("流通股快照", _circulating)
 
-    # 5:财务 raw(EastMoney 全量)+ lite 投影
-    ok &= step("财务 4 表同步(EastMoney)", _financial)
-
-    # 6:周线物化
+    # 5:周线物化
     ok &= step("周线物化", _weekly)
 
     log.info(f"===== fetch_initial finished, all_ok={ok} =====")

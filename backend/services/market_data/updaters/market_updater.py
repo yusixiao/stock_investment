@@ -66,6 +66,25 @@ def _get_repo(market: str):
     return MarketRepository(daily_dir, adjust_dir)
 
 
+def _seed_stock_list(market: str, adapter) -> list[str]:
+    """首建:拉股票清单落盘 stock_list.parquet,返回 code 列表。
+
+    仅 adapter 实现了 BasicDataAdapter.fetch_stock_list 时可用
+    (A 股 baostock ✓;HK/US yfinance 未实现 → 返回空)。"""
+    fetch = getattr(adapter, "fetch_stock_list", None)
+    if fetch is None:
+        return []
+    infos = fetch()
+    if not infos:
+        return []
+    from backend.repositories.basic_repo import BasicRepository
+
+    BasicRepository(DATA_DIR / "market" / market).write_stock_list(infos)
+    codes = sorted(i.code for i in infos)
+    logger.info(f"[{market}] stock list seeded: {len(codes)} codes")
+    return codes
+
+
 MARKETS = ["A", "HK", "US"]
 
 MAX_RETRIES = 3
@@ -180,8 +199,15 @@ def _update_market_kline(
 
     codes = repo.list_codes()
     if not codes:
-        logger.info(f"[{market}] No existing parquet files, skip")
-        return result
+        # 空目录首建回落(2026-12-28,远端自建数据):增量器原本对空目录直接
+        # skip(历史上首建靠本地数据迁移)。现在拉股票清单落盘作为 code 源,
+        # 既有增量路径(latest=None → 2010-01-01 全历史)天然支持首建。
+        logger.info(f"[{market}] empty daily dir — seeding stock list for first build")
+        seeded = _seed_stock_list(market, adapter)
+        if not seeded:
+            logger.info(f"[{market}] adapter has no stock list, skip first build")
+            return result
+        codes = seeded
 
     total = len(codes)
     # 关键: 只更新到「最后一个已收盘交易日」,避免把盘中 partial bar 写入历史
