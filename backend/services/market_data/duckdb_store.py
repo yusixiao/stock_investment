@@ -4,6 +4,7 @@ DuckDB 查询层 — 直接用 read_parquet() 查询现有 parquet 文件，不�
 """
 
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Optional
@@ -18,10 +19,21 @@ logger = logging.getLogger(__name__)
 MARKETS = ["A", "HK", "US"]
 FINANCIAL_TYPES = ["income", "balance", "cashflow", "indicator"]
 
+# 低内存部署模式(DSA_BUNDLE_START_DATE 设置即生效):
+# 跳过财务 4 表 + periodic_report 的 union_by_name 大视图(5858 文件 schema
+# 不齐,合并 schema 需读全部 footer,吃 3-4G 内存),data_cache 财务加载
+# 改走逐文件 pandas 路径(query_financial_file_bulk)。
+LIGHTWEIGHT_MODE = bool(os.getenv("DSA_BUNDLE_START_DATE"))
+
 
 class DuckDBStore:
     def __init__(self, db_path: str = ":memory:"):
         self._conn = duckdb.connect(db_path)
+        # 低内存部署:DSA_DUCKDB_MEMORY_LIMIT(如 "1GB")限制 DuckDB 缓冲/哈希内存,
+        # 防止大查询(全市场 ASOF/QUALIFY)在小内存机器上挤爆进程。未设置不生效。
+        _mem_limit = os.getenv("DSA_DUCKDB_MEMORY_LIMIT")
+        if _mem_limit:
+            self._conn.execute(f"SET memory_limit='{_mem_limit}'")
         # DuckDB 单连接非线程安全:多线程并发 execute 会让 cursor 状态相互踩坏,
         # fetchone()/fetchdf() 可能返回 None。data_cache 启动时三市并发 reload
         # 必须串行。所有公共并发热点方法(bulk / for_section)入口加锁。RLock
@@ -30,7 +42,13 @@ class DuckDBStore:
         self._setup_views()
 
     def _setup_views(self):
-        """为所有市场的 parquet 数据创建视图"""
+        """为所有市场的 parquet 数据创建视图
+
+        低内存部署(DSA_BUNDLE_START_DATE 设置)时跳过财务 4 表 + periodic_report
+        大视图:5858 文件 × ~200 列 schema 不齐,union_by_name 合并 schema 需读全部
+        footer,吃 3-4G 内存且 data_cache 财务加载走逐文件 pandas 路径不依赖它们。
+        """
+        lightweight = bool(LIGHTWEIGHT_MODE)
         for market in MARKETS:
             market_dir = MARKET_DIR / market
 
@@ -51,7 +69,10 @@ class DuckDBStore:
             if index_dir.exists():
                 self._create_glob_view(f"v_{market.lower()}_index", index_dir)
 
-            # 财务数据视图: v_{market}_{type}
+            if lightweight:
+                continue
+
+            # 财务数据视图: v_{market}_{type}(union_by_name 内存大户,轻量模式跳过)
             for fin_type in FINANCIAL_TYPES:
                 fin_dir = market_dir / "financial" / fin_type
                 if fin_dir.exists():
@@ -67,6 +88,13 @@ class DuckDBStore:
         # A 股 daily 已有 BaoStock 权威估值列,跳过
         for market in ("HK", "US"):
             self._override_daily_with_derived_valuation(market)
+
+        if lightweight:
+            logger.info(
+                "DuckDB lightweight mode: financial/periodic_report views skipped "
+                "(DSA_BUNDLE_START_DATE set; data_cache reads financials per-file)"
+            )
+            return
 
         # 港股通成分股快照视图(只在 HK 上有意义,需在 periodic_report 之前建好)
         # 数据落点 data/market/HK/membership/hk_connect.parquet,只读最新 as_of_date
@@ -875,9 +903,11 @@ class DuckDBStore:
         self,
         market: str,
         symbols: Optional[list[str]] = None,
+        start: Optional[str] = None,
     ) -> dict[str, pd.DataFrame]:
         """批量取估值序列(date/peTTM/pbMRQ/psTTM/pcfNcfTTM)。
         A 股直接来自 v_a_daily 的估值列;HK/US daily 不含估值时返回空 dict。
+        start: 可选日期下界(SQL 层过滤,低内存部署用于降低加载峰值)。
         """
         with self._lock:
             view = f"v_{market.lower()}_daily"
@@ -892,11 +922,15 @@ class DuckDBStore:
                 return {}
             select = ", ".join(["_symbol", "date"] + val_cols)
             params: list = []
-            where = ""
+            conditions: list[str] = []
             if symbols:
                 placeholders = ",".join(["?"] * len(symbols))
-                where = f"WHERE _symbol IN ({placeholders})"
+                conditions.append(f"_symbol IN ({placeholders})")
                 params.extend(symbols)
+            if start:
+                conditions.append("date >= ?")
+                params.append(start)
+            where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
             sql = f"SELECT {select} FROM {view} {where} ORDER BY _symbol, date"
             df = self._conn.execute(sql, params).fetchdf()
             return self._bulk_split(df, sort_col="date")
@@ -1061,6 +1095,71 @@ class DuckDBStore:
             "CONSTRUCT_LONG_ASSET",
         ],
     }
+
+    # 轻量模式逐文件读取的列映射:业务列名 → (raw 物理列名 or None=NULL 占位)。
+    # A 股 raw parquet 与 v_{market}_periodic_report 输出同名(同义统一仅在
+    # HK/US 视图里发生);A 独有列 raw 缺失时填 NULL。
+    _FILE_READ_ALIASES = {
+        "balance": {"MONETARYFUNDS": "CASH_EQUIVALENTS"},
+    }
+
+    def query_financial_file_bulk(
+        self,
+        market: str,
+        symbols: Optional[list[str]] = None,
+        fin_type: str = "indicator",
+    ) -> dict[str, pd.DataFrame]:
+        """逐文件 pandas 读财务表(轻量模式专用,输出与 query_periodic_report_bulk 对齐)。
+
+        与视图路径的差异:不创建 v_{market}_{fin_type} glob 大视图(5858 文件
+        × ~200 列 schema 不齐,union_by_name 合并吃 3-4G 内存),改为逐文件
+        read_parquet(columns=业务列),单文件缺列填 NaN;无额外峰值。
+
+        仅 A 股实现(HK/US 轻量部署暂不支持,调用方回落视图路径或空 dict)。
+        输出 = {_symbol: DataFrame(REPORT_DATE 升序 + _PERIODIC_COLS[fin_type])},
+        缺失业务列以 NaN 列补齐,与视图路径 NULL 占位语义一致。
+        """
+        if fin_type not in self._PERIODIC_COLS:
+            logger.warning(f"query_financial_file_bulk: unknown fin_type={fin_type}")
+            return {}
+        if market != "A":
+            logger.warning(
+                "query_financial_file_bulk: market=%s not supported (A only)", market
+            )
+            return {}
+        fin_dir = MARKET_DIR / market / "financial" / fin_type
+        if not fin_dir.exists():
+            return {}
+
+        aliases = self._FILE_READ_ALIASES.get(fin_type, {})
+        wanted = list(self._PERIODIC_COLS[fin_type])
+        out: dict[str, pd.DataFrame] = {}
+        files = sorted(fin_dir.glob("*.parquet"))
+        for f in files:
+            sym = f.stem
+            if symbols is not None and sym not in symbols:
+                continue
+            try:
+                df = pd.read_parquet(f)
+            except Exception as e:  # noqa: BLE001 — 单文件损坏不拖垮全量
+                logger.warning("financial file read failed: %s (%s)", f, e)
+                continue
+            n = len(df)
+            series: dict[str, pd.Series] = {}
+            for col in wanted:
+                src = aliases.get(col, col)
+                if src in df.columns:
+                    series[col] = df[src]
+                else:  # A 独有列 raw 缺失 → NaN 占位(与视图 NULL 语义一致)
+                    series[col] = pd.Series([None] * n, dtype="float64")
+            sub = pd.DataFrame({"REPORT_DATE": df["REPORT_DATE"], **series})
+            sub = sub.sort_values("REPORT_DATE").reset_index(drop=True)
+            out[sym] = sub
+        logger.info(
+            "query_financial_file_bulk: market=%s fin_type=%s in=%d out=%d",
+            market, fin_type, len(symbols) if symbols else len(files), len(out),
+        )
+        return out
 
     def query_periodic_report_bulk(
         self,

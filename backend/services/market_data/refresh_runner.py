@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,6 +17,15 @@ from services.market_data.refresh_state import RefreshStateStore
 
 logger = logging.getLogger(__name__)
 MARKETS = ("A", "HK", "US")
+
+# 低内存部署开关:跳过 HK/US 的 data_cache 常驻重建(见 data_cache.py 同名开关)
+_SKIP_HKUS_CACHE = (
+    os.getenv("DSA_BUNDLE_SKIP_HKUS", "0") == "1" and os.getenv("DSA_BUNDLE_MARKETS", "A").upper() == "A"
+)
+
+
+def _cache_rebuild_skipped(market: str) -> bool:
+    return _SKIP_HKUS_CACHE and market in ("HK", "US")
 
 
 def _default_update_market(market: str):
@@ -271,6 +281,17 @@ class RefreshRunner:
     def _refresh_derived(
         self, refresh_id: str, market: str, failures: dict[str, str]
     ) -> None:
+
+        # 低内存部署(DSA_BUNDLE_SKIP_HKUS=1):HK/US 只更新源数据 + 视图,
+        # 不重建常驻 bundle(cache 直接标 ready,无 stale 标记),省 2-3G 内存。
+        if _cache_rebuild_skipped(market):
+            version = self.store.get_market_version(market)
+            self.store.record_market_stage(
+                refresh_id, market, "cache", "success", {"status": "skipped", "reason": "DSA_BUNDLE_SKIP_HKUS"}
+            )
+            self.store.finish_market(refresh_id, market, version, "ready", False)
+            logger.info("cache rebuild skipped for %s (DSA_BUNDLE_SKIP_HKUS)", market)
+            return
 
         self.store.record_market_stage(refresh_id, market, "cache", "running")
         try:

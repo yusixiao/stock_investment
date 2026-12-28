@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import logging
+import gc
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -27,13 +29,50 @@ import numpy as np
 import pandas as pd
 
 from services.backtest.indicators import compute_indicators
-from services.market_data.duckdb_store import get_store
+from services.market_data.duckdb_store import LIGHTWEIGHT_MODE, get_store
 from services.market_data.stock_data import aggregate_kline
 
 logger = logging.getLogger(__name__)
 
 
 SUPPORTED_MARKETS = ("A", "HK", "US")
+
+# ---------- 低内存部署开关(2026-12-28)----------
+# 2C/4G 小机器部署:裁剪 bundle 常驻内存。三个旋钮(均可独立关):
+# - DSA_BUNDLE_START_DATE="2016-01-01"  裁掉此日期前的日线/周线/月线/估值
+#   (weekly/monthly 由裁剪后的 daily 重新聚合,指标窗口随数据起点自然预热)
+# - DSA_BUNDLE_FLOAT32=1               OHLCV/估值数值列 float64→float32(内存减半)
+# - DSA_BUNDLE_SKIP_HKUS=1             不预载 HK/US bundle(仅按需,监控用不到时省 2-3G)
+# 未设置时行为与旧版完全一致(全历史 + float64),不影响本地/大内存环境。
+BUNDLE_START_DATE = os.getenv("DSA_BUNDLE_START_DATE") or None
+BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
+BUNDLE_SKIP_HKUS = os.getenv("DSA_BUNDLE_SKIP_HKUS", "0") == "1"
+
+# 分批加载批大小(仅 DSA_BUNDLE_START_DATE 启用时走分批路径)
+_BULK_BATCH_SIZE = 500
+
+_FLOAT32_COLUMNS = ("open", "high", "low", "close", "volume", "amount")
+_VALUATION_FLOAT32_COLUMNS = ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM")
+
+
+def _downcast_float_columns(df: pd.DataFrame, columns) -> pd.DataFrame:
+    """把指定 float64 列原地降为 float32,不存在的列跳过。"""
+    for c in columns:
+        if c in df.columns and str(df[c].dtype) == "float64":
+            df[c] = df[c].astype("float32")
+    return df
+
+
+def _trim_bundle_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """按部署开关裁剪单个 DataFrame:历史窗口 + float32。"""
+    if BUNDLE_START_DATE:
+        df = df[df["date"] >= BUNDLE_START_DATE].copy()
+        if df.empty:
+            return df
+    if BUNDLE_FLOAT32:
+        df = _downcast_float_columns(df, _FLOAT32_COLUMNS)
+        df = _downcast_float_columns(df, _VALUATION_FLOAT32_COLUMNS)
+    return df
 
 
 @dataclass
@@ -124,15 +163,45 @@ _lock = threading.Lock()
 
 
 def _load_stock_data_full(market: str) -> dict[str, pd.DataFrame]:
-    """全市场 + 全历史拉取前复权 K 线。"""
+    """全市场拉取前复权 K 线。低内存部署(DSA_BUNDLE_START_DATE)时:
+    - SQL 层裁历史(避免全量读入再裁的 2× 峰值)
+    - 按 symbol 分批查询(每批 BULK_BATCH_SIZE 只),ASOF JOIN 的中间物化
+      随批释放,峰值从 ~8-13G 降到 ~1-2G,这是小内存机器能跑的关键。
+    未设置开关时保持单次全量 bulk(最快路径,与旧版一致)。"""
     store = get_store()
-    return store.query_qfq_kline_bulk(market=market, symbols=None, start=None, end=None)
+    start = BUNDLE_START_DATE
+    if not start:
+        return store.query_qfq_kline_bulk(market=market, symbols=None, start=None, end=None)
+
+    # 分批:先拿 symbol 清单(不物化 K 线),再逐批 ASOF 查询
+    all_syms = store.query(
+        f"SELECT DISTINCT _symbol FROM v_{market.lower()}_daily "
+        + ("WHERE date >= ?" if start else "")
+        + " ORDER BY _symbol",
+        [start] if start else [],
+    )["_symbol"].tolist()
+    logger.info(
+        "data_cache: batched bulk load market=%s start=%s total_symbols=%d batch=%d",
+        market, start, len(all_syms), _BULK_BATCH_SIZE,
+    )
+    out: dict[str, pd.DataFrame] = {}
+    for i in range(0, len(all_syms), _BULK_BATCH_SIZE):
+        batch = all_syms[i : i + _BULK_BATCH_SIZE]
+        part = store.query_qfq_kline_bulk(market=market, symbols=batch, start=start, end=None)
+        # 立即降精度:OHLCV fp32(指标列在 _aggregate_and_compute 里降),
+        # 让批量中间结果尽早变小
+        if BUNDLE_FLOAT32:
+            for df in part.values():
+                _downcast_float_columns(df, _FLOAT32_COLUMNS)
+        out.update(part)
+        gc.collect()
+    return out
 
 
 def _load_valuation(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     """估值序列(English schema:date / peTTM / pbMRQ / psTTM / pcfNcfTTM)。"""
     try:
-        out = get_store().query_valuation_bulk(market, symbols)
+        out = get_store().query_valuation_bulk(market, symbols, start=BUNDLE_START_DATE)
         logger.info(
             "_load_valuation: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -159,11 +228,16 @@ def _load_financial(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     """财务指标 — 走业务视图 v_{market}_periodic_report 的 indicator 列子集
     (REPORT_DATE / ROEJQ / EPSJB / BPS / 三市场共有 + A 独有 NULL 占位)。
     Phase 2(2026-05-28):从 raw view 切到业务视图,HK/US schema 自动统一。
+    轻量模式(不建财务大视图)时改走逐文件 pandas 读路径。
     """
     try:
-        out = get_store().query_periodic_report_bulk(
-            market, symbols, fin_type="indicator"
-        )
+        store = get_store()
+        if LIGHTWEIGHT_MODE:
+            out = store.query_financial_file_bulk(market, symbols, fin_type="indicator")
+        else:
+            out = store.query_periodic_report_bulk(
+                market, symbols, fin_type="indicator"
+            )
         logger.info(
             "_load_financial: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -176,12 +250,16 @@ def _load_financial(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
 def _load_balance(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     """资产负债表 — 走业务视图 balance 列子集(MONETARYFUNDS 已从 HK/US 的
     CASH_EQUIVALENTS 同义统一,GOODWILL/INDUSTRY_NAME 在 HK NULL fill)。
-    Phase 2(2026-05-28)切业务视图。
+    Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
     """
     try:
-        out = get_store().query_periodic_report_bulk(
-            market, symbols, fin_type="balance"
-        )
+        store = get_store()
+        if LIGHTWEIGHT_MODE:
+            out = store.query_financial_file_bulk(market, symbols, fin_type="balance")
+        else:
+            out = store.query_periodic_report_bulk(
+                market, symbols, fin_type="balance"
+            )
         logger.info(
             "_load_balance: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -194,12 +272,16 @@ def _load_balance(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
 def _load_cashflow(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     """现金流量表 — 走业务视图 cashflow 列子集(CAPEX / CONSTRUCT_LONG_ASSET
     互为别名,HK/US 物理 CAPEX 自动暴露到 CONSTRUCT_LONG_ASSET 兼容旧引用)。
-    Phase 2(2026-05-28)切业务视图。
+    Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
     """
     try:
-        out = get_store().query_periodic_report_bulk(
-            market, symbols, fin_type="cashflow"
-        )
+        store = get_store()
+        if LIGHTWEIGHT_MODE:
+            out = store.query_financial_file_bulk(market, symbols, fin_type="cashflow")
+        else:
+            out = store.query_periodic_report_bulk(
+                market, symbols, fin_type="cashflow"
+            )
         logger.info(
             "_load_cashflow: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -212,10 +294,14 @@ def _load_cashflow(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
 def _load_income(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
     """利润表 — 走业务视图 income 列子集(PARENT_NETPROFIT 三市场共有,
     TOTAL_OPERATE_INCOME 仅 A 股,HK/US NULL fill)。L1.3 信誉评级用。
-    Phase 2(2026-05-28)切业务视图。
+    Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
     """
     try:
-        out = get_store().query_periodic_report_bulk(market, symbols, fin_type="income")
+        store = get_store()
+        if LIGHTWEIGHT_MODE:
+            out = store.query_financial_file_bulk(market, symbols, fin_type="income")
+        else:
+            out = store.query_periodic_report_bulk(market, symbols, fin_type="income")
         logger.info(
             "_load_income: market=%s in=%d out=%d", market, len(symbols), len(out)
         )
@@ -293,6 +379,22 @@ def _load_market_blocking(
     try:
         t0 = time.time()
         stock_data_raw = _load_stock_data_full(market)
+        if BUNDLE_START_DATE or BUNDLE_FLOAT32:
+            # 低内存部署:裁历史 + 降精度。在聚合前裁 daily,
+            # weekly/monthly 与指标窗口都从裁剪后数据预热(见 _trim_bundle_dataframe)。
+            trimmed = {}
+            for sym, df in stock_data_raw.items():
+                t = _trim_bundle_dataframe(df)
+                if not t.empty:
+                    trimmed[sym] = t
+            dropped = len(stock_data_raw) - len(trimmed)
+            stock_data_raw = trimmed
+            gc.collect()
+            logger.info(
+                "data_cache: bundle trim applied market=%s start=%s fp32=%s "
+                "symbols=%d (dropped %d pre-cutoff)",
+                market, BUNDLE_START_DATE, BUNDLE_FLOAT32, len(stock_data_raw), dropped,
+            )
         symbols = list(stock_data_raw.keys())
         p.current = len(symbols)
         p.total = len(symbols)
@@ -323,6 +425,13 @@ def _load_market_blocking(
         # DuckDB 单连接不支持并发查询(会触发 "result closed"),串行执行。
         t2 = time.time()
         valuation_data = _load_valuation(market, symbols)
+        if (BUNDLE_START_DATE or BUNDLE_FLOAT32) and valuation_data:
+            valuation_data = {
+                sym: t
+                for sym, df in valuation_data.items()
+                if (t := _trim_bundle_dataframe(df)) is not None and not t.empty
+            }
+            gc.collect()
         dividend_data = _load_dividend(market, symbols)
         financial_data = _load_financial(market, symbols)
         balance_data = _load_balance(market, symbols)
