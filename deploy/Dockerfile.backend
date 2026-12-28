@@ -19,6 +19,10 @@ COPY scripts ./scripts
 # baostock 数据目录(登录缓存)
 ENV BAOSTOCK_HOME=/app/data/baostock
 
+# main.py 挂载点在 backend/(main.py 自己把项目根插 sys.path,backend.* 与
+# services.* 双 import 风格均可用)
+WORKDIR /app/backend
+
 EXPOSE 8000
 
 # 单 worker 铁律(deployment.md):APScheduler + SQLite 不可多进程
