@@ -241,6 +241,10 @@ class BaoStockAdapter(MarketDataAdapter, BasicDataAdapter, EventDataAdapter):
                     and not (isinstance(val, float) and pd.isna(val))
                 ):
                     data[field] = val
+            # 停牌日行(baostock 只回 date/tradestatus,OHLC 缺失)丢弃:
+            # 停牌日无成交价,与本地历史数据口径一致(2026-12-28 远端首建发现)
+            if not all(k in data for k in ("open", "high", "low", "close")):
+                continue
             if "volume" not in data:
                 data["volume"] = 0.0
             if "amount" not in data:
