@@ -248,6 +248,33 @@ def _load_valuation(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
         return {}
 
 
+def _load_valuation_weekly_batched(
+    market: str, symbols: list[str], stock_data: dict[str, pd.DataFrame]
+) -> dict[str, pd.DataFrame]:
+    """周线模式估值:分批读日级 → 逐批 as-of 采样到周五 → fp32 → 释放。
+
+    与 K 线分批同理:一次性物化日级全量估值(~0.9G)在 2.5G 容器 limit
+    下触发 cgroup OOM(2026-12-29 远端部署实测);分批后峰值 = 单批
+    (~0.08G)+ 已存采样(~0.2G)。
+    """
+    out: dict[str, pd.DataFrame] = {}
+    store = get_store()
+    for i in range(0, len(symbols), _BULK_BATCH_SIZE):
+        batch = symbols[i : i + _BULK_BATCH_SIZE]
+        try:
+            daily_val = store.query_valuation_bulk(
+                market, batch, start=BUNDLE_START_DATE
+            )
+        except Exception as e:  # noqa: BLE001 — 单批失败不拖垮全量
+            logger.exception("valuation batch failed (offset=%d): %s", i, e)
+            continue
+        out.update(_sample_valuation_weekly(daily_val, stock_data))
+        del daily_val
+        gc.collect()
+    logger.info("_load_valuation_weekly_batched: %d symbols", len(out))
+    return out
+
+
 def _sample_valuation_weekly(
     valuation: dict[str, pd.DataFrame], stock_data: dict[str, pd.DataFrame]
 ) -> dict[str, pd.DataFrame]:
@@ -494,10 +521,11 @@ def _load_market_blocking(
         p.phase = f"指标预算完成,加载估值/分红/财务({len(symbols)} 只)..."
         # DuckDB 单连接不支持并发查询(会触发 "result closed"),串行执行。
         t2 = time.time()
-        valuation_data = _load_valuation(market, symbols)
-        if WEEKLY_MODE and valuation_data:
-            valuation_data = _sample_valuation_weekly(valuation_data, stock_data)
-            gc.collect()
+        if WEEKLY_MODE:
+            # 周线模式:分批读日级 → 逐批采样到周五(全量物化会 OOM,见函数 doc)
+            valuation_data = _load_valuation_weekly_batched(market, symbols, stock_data)
+        else:
+            valuation_data = _load_valuation(market, symbols)
         if (BUNDLE_START_DATE or BUNDLE_FLOAT32) and not WEEKLY_MODE and valuation_data:
             valuation_data = {
                 sym: t

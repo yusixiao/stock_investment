@@ -30,10 +30,41 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 500
 
 WEEKLY_DIR_NAME = "weekly"
+DATES_INDEX_NAME = "_dates.json"
 
 
 def weekly_dir(market: str) -> Path:
     return MARKET_DIR / market / WEEKLY_DIR_NAME
+
+
+def dates_index_path(market: str) -> Path:
+    return weekly_dir(market) / DATES_INDEX_NAME
+
+
+def save_dates_index(market: str) -> int:
+    """物化后落盘全局时间轴(全市场周五并集,升序去重)。
+
+    stream 模式启动时零扫描拿到全局轴(2026-12-29 流式方案)。"""
+    import json
+
+    d = weekly_dir(market)
+    dates: set[str] = set()
+    for p in d.glob("*.parquet"):
+        dates.update(pd.read_parquet(p, columns=["date"])["date"])
+    ordered = sorted(dates)
+    dates_index_path(market).write_text(json.dumps(ordered), encoding="utf-8")
+    logger.info("weekly dates index saved: market=%s days=%d", market, len(ordered))
+    return len(ordered)
+
+
+def load_dates_index(market: str) -> list[str]:
+    """读全局时间轴;无索引时即时构建并落盘(懒初始化)。"""
+    p = dates_index_path(market)
+    if not p.exists():
+        save_dates_index(market)
+    import json
+
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def list_weekly_symbols(market: str) -> list[str]:
@@ -81,11 +112,13 @@ def build_weekly(market: str, symbols: list[str] | None = None) -> dict:
             built += 1
 
     elapsed = time.time() - t0
+    # 全局时间轴同步更新(stream 模式的启动零扫描依赖)
+    n_dates = save_dates_index(market)
     logger.info(
-        "weekly build done: market=%s built=%d empty=%d elapsed=%.1fs",
-        market, built, empty, elapsed,
+        "weekly build done: market=%s built=%d empty=%d dates=%d elapsed=%.1fs",
+        market, built, empty, n_dates, elapsed,
     )
-    return {"built": built, "skipped_empty": empty, "elapsed_sec": round(elapsed, 1)}
+    return {"built": built, "skipped_empty": empty, "dates": n_dates, "elapsed_sec": round(elapsed, 1)}
 
 
 def sync_weekly_symbols(market: str, symbols: list[str]) -> dict:

@@ -70,18 +70,27 @@ def _seed_stock_list(market: str, adapter) -> list[str]:
     """首建:拉股票清单落盘 stock_list.parquet,返回 code 列表。
 
     仅 adapter 实现了 BasicDataAdapter.fetch_stock_list 时可用
-    (A 股 baostock ✓;HK/US yfinance 未实现 → 返回空)。"""
+    (A 股 baostock ✓;HK/US yfinance 未实现 → 返回空)。
+    口径(2026-12-28 与本地 daily 对齐):仅 stock_type=="1"(股票,含退市,
+    5531≈本地 5524);指数(2)/可转债(4)/ETF(5)不入 daily。"""
     fetch = getattr(adapter, "fetch_stock_list", None)
     if fetch is None:
         return []
     infos = fetch()
     if not infos:
         return []
+    filtered = [i for i in infos if getattr(i, "stock_type", None) == "1"]
+    if not filtered:
+        # 旧 adapter 无 type 字段时退回全集(与历史行为一致)
+        filtered = infos
     from backend.repositories.basic_repo import BasicRepository
 
-    BasicRepository(DATA_DIR / "market" / market).write_stock_list(infos)
-    codes = sorted(i.code for i in infos)
-    logger.info(f"[{market}] stock list seeded: {len(codes)} codes")
+    BasicRepository(DATA_DIR / "market" / market).write_stock_list(filtered)
+    codes = sorted(i.code for i in filtered)
+    logger.info(
+        f"[{market}] stock list seeded: {len(codes)} codes "
+        f"(from {len(infos)}, type=1 only)"
+    )
     return codes
 
 

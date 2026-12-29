@@ -99,3 +99,18 @@ start_date/START_DATE 在 stream 模式下失去意义(窗口覆盖用户回测�
 
 StreamingWindowProvider 0.5d + engine initial_state 0.5d + scan 流式 0.25d
 + dates 索引落盘 0.1d + 逐字节验证 0.5d ≈ **2 天**。
+
+## 补充:流式粒度参数化(2026-12-29 确认)
+
+流式窗体支持 weekly/daily 两种粒度(`DSA_STREAM_GRANULARITY`,回测请求级参数,
+时间轴粒度随请求):
+
+| 粒度 | 窗长 | 缓冲 | 峰值内存 | 数据源 |
+|---|---|---|---|---|
+| weekly | ~52 周 | 60 周 | ~0.6G | data/market/A/weekly/ |
+| daily | ~1 年(250 交易日) | 按策略 max_lookback(60~420 交易日) | ~0.85G | data/market/A/daily/ |
+
+- 缓冲长度 = 策略声明式参数 `max_lookback_periods`(Strategy 基类新增,
+  默认 60;月线指标用户声明更大),流式 driver 据此定缓冲,不做全局最大值。
+- daily 流式使 2C/4G 机器首次可跑全历史日线精度回测(常驻 4G+ 的唯一替代)。
+- 实施顺序:weekly 先行,同一 Provider/driver 框架,daily 跟随。
