@@ -23,6 +23,7 @@ services:
       DSA_BUNDLE_GRANULARITY: "weekly"
       DSA_BUNDLE_FLOAT32: "1"
       DSA_DUCKDB_MEMORY_LIMIT: "1GB"
+      DSA_BUNDLE_START_DATE: "2018-01-01"
       # 周线 bundle 全历史常驻 ~1.1G(fp32),如需再压可设 DSA_BUNDLE_START_DATE
       # ---- 调度/存储 ----
       DSA_PORTFOLIO_DB: /app/data/portfolio.db
