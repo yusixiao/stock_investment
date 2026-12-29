@@ -184,6 +184,9 @@ def _load_stock_data_weekly() -> dict[str, pd.DataFrame]:
             f"weekly bundle mode requires {d} — run scripts/build_weekly_parquet.py first"
         )
     for f in sorted(d.glob("*.parquet")):
+        # 排除元文件:valuation_weekly(估值采样物化)不是行情,列结构不同
+        if f.stem == "valuation_weekly":
+            continue
         df = pd.read_parquet(f)
         if BUNDLE_START_DATE:
             df = df[df["date"] >= BUNDLE_START_DATE].copy()

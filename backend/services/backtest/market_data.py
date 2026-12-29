@@ -107,11 +107,13 @@ class MarketData:
         income: dict[str, pd.DataFrame] | None = None,
         weekly_data: dict[str, pd.DataFrame] | None = None,
         monthly_data: dict[str, pd.DataFrame] | None = None,
+        dates_override: list[str] | None = None,
     ):
         if not stock_data:
             raise ValueError("MarketData requires non-empty stock_data")
 
         self._frequency = frequency
+        self._dates_override: list[str] | None = dates_override
         self._valuation = valuation or {}
         self._dividend = dividend or {}
         self._financial = financial or {}
@@ -270,6 +272,10 @@ class MarketData:
         self.dates: list[str] = (
             np.unique(np.concatenate(_date_arrays)).tolist() if _date_arrays else []
         )
+        # 流式模式:窗口数据的时间轴必须升维到全局轴(engine 的 idx 是全局
+        # 编号;窗口数据覆盖不到的日期由 get_bar_at 返回 None 自然跳过)。
+        if self._dates_override is not None:
+            self.dates = list(self._dates_override)
 
         # 向后兼容:若策略 frequency 为 weekly/monthly 但调用方未提供预算
         # weekly/monthly_data,启动时按需聚合一次(此前 MarketData 的固定行为)。

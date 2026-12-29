@@ -49,6 +49,7 @@ class BacktestEngine:
         log_dir: Path | None = None,
         enable_decision_log: bool = True,
         snapshot: BacktestDataSnapshot | None = None,
+        dates_override: list[str] | None = None,
     ):
         self._strategy = strategy
         self._data_snapshot = snapshot
@@ -96,6 +97,8 @@ class BacktestEngine:
             income=income_data,
             weekly_data=weekly_data,
             monthly_data=monthly_data,
+            # 流式模式:窗口数据 + 全局时间轴(engine idx 为全局编号)
+            dates_override=dates_override,
         )
         self._log_sink = DecisionLogSink(log_dir, enabled=enable_decision_log)
         self._on_progress = on_progress
@@ -176,7 +179,12 @@ class BacktestEngine:
 
     # ---------- 主循环 ----------
 
-    def run(self) -> dict:
+    def run(self, initial_state: dict | None = None) -> dict:
+        """跑一个迭代窗口。``initial_state`` 由流式驱动器传入跨窗状态
+        (docs/plans/2026-12-29-weekly-streaming.md):
+        {broker, screener_cache, target_symbols, prev_period_key, prev_closes,
+        equity_curve};不传 = 单窗一次跑完(resident 现行为)。
+        run() 结束后 ``self.final_state`` 携带同名状态供下一窗续跑。"""
         dates = self._market_data.dates
         n_bars = len(dates)
         iter_start = self._iter_start
@@ -203,11 +211,21 @@ class BacktestEngine:
                 },
             )
 
-        target_symbols: set[str] = set()
-        screener_cache: list[str] = []
-        prev_period_key: str | None = None
-        prev_closes: dict[str, float] = {}
-        equity_curve: list[dict] = []
+        # 跨窗状态:initial_state 恢复(流式模式),否则全新起跑
+        if initial_state:
+            self._broker = initial_state["broker"]
+            self._initial_capital = self._broker.portfolio.initial_capital
+            screener_cache: list[str] = list(initial_state["screener_cache"])
+            prev_period_key: str | None = initial_state["prev_period_key"]
+            prev_closes: dict[str, float] = dict(initial_state["prev_closes"])
+            equity_curve: list[dict] = list(initial_state["equity_curve"])
+            target_symbols: set[str] = set(initial_state["target_symbols"])
+        else:
+            target_symbols: set[str] = set()
+            screener_cache: list[str] = []
+            prev_period_key: str | None = None
+            prev_closes: dict[str, float] = {}
+            equity_curve: list[dict] = []
         progress_done = 0
 
         for idx in range(iter_start, iter_end + 1):
@@ -215,7 +233,8 @@ class BacktestEngine:
             current_bars, current_prices = self._build_bar(idx)
 
             # 1) T+1 撮合:用今日 bar 填昨日挂单,prev_closes 仅用于涨跌停判定
-            if idx > iter_start and self._broker.pending_orders:
+            # (流式跨窗:窗首有上窗尾挂单且 prev_closes 已恢复 → 立即撮合)
+            if self._broker.pending_orders and prev_closes:
                 fills = self._broker.fill_orders(
                     current_date, current_bars, prev_closes
                 )
@@ -287,6 +306,16 @@ class BacktestEngine:
             )
         # 落盘日志缓冲
         self._log_sink.flush()
+
+        # 跨窗状态(流式驱动器续跑用;resident 单窗调用可忽略)
+        self.final_state = {
+            "broker": self._broker,
+            "screener_cache": screener_cache,
+            "target_symbols": target_symbols,
+            "prev_period_key": prev_period_key,
+            "prev_closes": prev_closes,
+            "equity_curve": equity_curve,
+        }
 
         # trades 输出为 round-trip(buy/sell 配对),前端按此 schema 渲染。
         # 单边事件保留在 raw_trades,便于审计与回放。

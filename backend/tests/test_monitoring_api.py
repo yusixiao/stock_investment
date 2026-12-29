@@ -173,13 +173,16 @@ def test_strategy_monitor_defaults_next_run_date_from_trading_calendar(client):
     http, _ = client
     # 日历相对今天动态生成:写死的历史日期会随时间流逝而失效
     # (candidates = dates > today,固定过去日期恒为空 → next_run_date=None)。
+    # weekly 的 due 要求「period 首日」在候选内且 > today —— 本周 period 首日
+    # (周一)在 today(周二)之前必被排除,因此日历必须含**下周一**。
     from datetime import date, timedelta
 
     today = date.today()
+    next_monday = today + timedelta(days=(7 - today.isoweekday()) + 1)
     calendar = [
         (today - timedelta(days=1)).isoformat(),
-        (today + timedelta(days=1)).isoformat(),
-        (today + timedelta(days=2)).isoformat(),
+        next_monday.isoformat(),
+        (next_monday + timedelta(days=1)).isoformat(),
     ]
     with patch("routers.monitoring.get_monitoring_store") as get_store:
         get_store.return_value.get_trading_dates.return_value = calendar

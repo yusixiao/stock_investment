@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 500
 
 WEEKLY_DIR_NAME = "weekly"
+VALUATION_WEEKLY_NAME = "valuation_weekly.parquet"
 DATES_INDEX_NAME = "_dates.json"
 
 
@@ -65,6 +66,55 @@ def load_dates_index(market: str) -> list[str]:
     import json
 
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def build_valuation_weekly(market: str = "A") -> dict:
+    """日级估值 → 周五 as-of 采样,物化单文件 data/market/{mkt}/weekly/
+    valuation_weekly.parquet(_symbol, date, peTTM, pbMRQ, psTTM, pcfNcfTTM)。
+
+    动机(2026-12-29):流式 load_window 若每窗重查日级估值(DuckDB 大视图
+    分批查询)需 ~110s/窗;采样是确定性变换,物化后窗口读取走单文件
+    filters 下推(~3s)。跟随 build_weekly 一起产出(周线 date 是采样锚)。"""
+    import time as _t
+
+    t0 = _t.time()
+    from services.market_data.duckdb_store import get_store
+
+    store = get_store()
+    vd = store.query_valuation_bulk(market, None)  # 全量日级,一次性
+    rows: list[pd.DataFrame] = []
+    d = weekly_dir(market)
+    for sym, v in vd.items():
+        f = d / f"{sym}.parquet"
+        if not f.exists() or v is None or v.empty:
+            continue
+        wd = pd.read_parquet(f, columns=["date"])
+        dates = pd.DataFrame({"_dt": pd.to_datetime(wd["date"])})
+        vv = v.copy()
+        vv["_dt"] = pd.to_datetime(vv["date"])
+        sampled = pd.merge_asof(
+            dates.sort_values("_dt"), vv.sort_values("_dt"),
+            on="_dt", direction="backward",
+        )
+        sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
+        sampled = sampled.drop(columns=["_dt"])
+        sampled["_symbol"] = sym
+        rows.append(sampled.reset_index(drop=True))
+    if not rows:
+        logger.warning("valuation_weekly: no data for market=%s", market)
+        return {"rows": 0, "symbols": 0}
+    merged = pd.concat(rows, ignore_index=True)
+    merged = merged.sort_values(["_symbol", "date"]).reset_index(drop=True)
+    out = d / VALUATION_WEEKLY_NAME
+    tmp = d / "valuation_weekly.tmp"
+    merged.to_parquet(tmp, index=False)
+    tmp.replace(out)
+    elapsed = _t.time() - t0
+    logger.info(
+        "valuation_weekly saved: market=%s rows=%d syms=%d elapsed=%.1fs",
+        market, len(merged), merged["_symbol"].nunique(), elapsed,
+    )
+    return {"rows": len(merged), "symbols": int(merged["_symbol"].nunique()), "elapsed_sec": round(elapsed, 1)}
 
 
 def list_weekly_symbols(market: str) -> list[str]:
@@ -112,8 +162,12 @@ def build_weekly(market: str, symbols: list[str] | None = None) -> dict:
             built += 1
 
     elapsed = time.time() - t0
-    # 全局时间轴同步更新(stream 模式的启动零扫描依赖)
+    # 全局时间轴 + 周采样估值同步产出(stream 模式依赖)
     n_dates = save_dates_index(market)
+    try:
+        build_valuation_weekly(market)
+    except Exception as exc:  # noqa: BLE001 — 估值物化失败不阻断周线交付
+        logger.warning("valuation_weekly build failed: %s", exc)
     logger.info(
         "weekly build done: market=%s built=%d empty=%d dates=%d elapsed=%.1fs",
         market, built, empty, n_dates, elapsed,
