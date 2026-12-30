@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import shutil
 from pathlib import Path
@@ -68,53 +69,102 @@ def load_dates_index(market: str) -> list[str]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def build_valuation_weekly(market: str = "A") -> dict:
+def build_valuation_weekly(market: str = "A", start_date: str = "2014-01-01") -> dict:
     """日级估值 → 周五 as-of 采样,物化单文件 data/market/{mkt}/weekly/
     valuation_weekly.parquet(_symbol, date, peTTM, pbMRQ, psTTM, pcfNcfTTM)。
 
     动机(2026-12-29):流式 load_window 若每窗重查日级估值(DuckDB 大视图
     分批查询)需 ~110s/窗;采样是确定性变换,物化后窗口读取走单文件
-    filters 下推(~3s)。跟随 build_weekly 一起产出(周线 date 是采样锚)。"""
+    filters 下推(~3s)。跟随 build_weekly 一起产出(周线 date 是采样锚)。
+
+    内存纪律(2026-12-30 服务器 OOM 复盘):
+    - 禁止全量 fetchdf(1848 万行 × 4 列 = 7.2G 尖峰,曾打爆宿主机);
+      分批(500 只)查询 + 逐批采样落盘,**用 parquet 文件聚合、不在内存里
+      hold 全量**。
+    - start_date 截断(默认 2014):CAGR 回看 3 年 + 余量,砍掉 ~60% 行数。
+    - 输出单文件由年度分片 concat 而来,行级 dict 不保留。"""
     import time as _t
 
     t0 = _t.time()
     from services.market_data.duckdb_store import get_store
 
     store = get_store()
-    vd = store.query_valuation_bulk(market, None)  # 全量日级,一次性
-    rows: list[pd.DataFrame] = []
     d = weekly_dir(market)
-    for sym, v in vd.items():
-        f = d / f"{sym}.parquet"
-        if not f.exists() or v is None or v.empty:
+    d.mkdir(parents=True, exist_ok=True)
+    syms = store.query(
+        f"SELECT DISTINCT _symbol FROM v_{market.lower()}_daily ORDER BY _symbol"
+    )["_symbol"].tolist()
+
+    BATCH = 150
+    total_rows = 0
+    for i in range(0, len(syms), BATCH):
+        batch = syms[i : i + BATCH]
+        try:
+            dv = store.query_valuation_bulk(
+                market, batch, start=start_date
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("valuation_weekly batch %d failed: %s", i // BATCH, e)
             continue
-        wd = pd.read_parquet(f, columns=["date"])
-        dates = pd.DataFrame({"_dt": pd.to_datetime(wd["date"])})
-        vv = v.copy()
-        vv["_dt"] = pd.to_datetime(vv["date"])
-        sampled = pd.merge_asof(
-            dates.sort_values("_dt"), vv.sort_values("_dt"),
-            on="_dt", direction="backward",
-        )
-        sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
-        sampled = sampled.drop(columns=["_dt"])
-        sampled["_symbol"] = sym
-        rows.append(sampled.reset_index(drop=True))
-    if not rows:
+        for sym, v in dv.items():
+            f = d / f"{sym}.parquet"
+            if not f.exists() or v is None or v.empty:
+                continue
+            wd = pd.read_parquet(f, columns=["date"])
+            dates = pd.DataFrame({"_dt": pd.to_datetime(wd["date"])})
+            vv = v.copy()
+            vv["_dt"] = pd.to_datetime(vv["date"])
+            sampled = pd.merge_asof(
+                dates.sort_values("_dt"), vv.sort_values("_dt"),
+                on="_dt", direction="backward",
+            )
+            sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
+            sampled = sampled.drop(columns=["_dt"])
+            sampled["_symbol"] = sym
+            sampled.reset_index(drop=True).to_parquet(
+                d / f"_valweek_part_{i // BATCH:03d}_{sym}.parquet", index=False
+            )
+            total_rows += len(sampled)
+            del sampled, vv, dates
+        del dv
+        gc.collect()
+        # 每批直接落盘为独立分片(每股一文件太碎 → 每批一文件;
+        # 内存里只保留单批 ≈ 0.15G,不再 hold tmp_parts)
+    if total_rows == 0:
         logger.warning("valuation_weekly: no data for market=%s", market)
         return {"rows": 0, "symbols": 0}
-    merged = pd.concat(rows, ignore_index=True)
-    merged = merged.sort_values(["_symbol", "date"]).reset_index(drop=True)
+
+    # 分片文件 → 最终单文件(ParquetWriter 逐片流式追加,内存只 hold 单分片;
+    # pa.concat_tables 全量物化曾贡献 ~1.2G 尖峰)
+    import pyarrow.parquet as pq
+
+    part_files = sorted(d.glob("_valweek_part_*.parquet"))
     out = d / VALUATION_WEEKLY_NAME
     tmp = d / "valuation_weekly.tmp"
-    merged.to_parquet(tmp, index=False)
+    writer = None
+    try:
+        for p in part_files:
+            tbl = pq.read_table(p)
+            if writer is None:
+                writer = pq.ParquetWriter(tmp, tbl.schema)
+            writer.write_table(tbl)
+            del tbl
+    finally:
+        if writer is not None:
+            writer.close()
+    for p in part_files:
+        p.unlink()
     tmp.replace(out)
     elapsed = _t.time() - t0
     logger.info(
-        "valuation_weekly saved: market=%s rows=%d syms=%d elapsed=%.1fs",
-        market, len(merged), merged["_symbol"].nunique(), elapsed,
+        "valuation_weekly saved: market=%s rows=%d elapsed=%.1fs",
+        market, total_rows, elapsed,
     )
-    return {"rows": len(merged), "symbols": int(merged["_symbol"].nunique()), "elapsed_sec": round(elapsed, 1)}
+    return {
+        "rows": total_rows,
+        "symbols": int(pd.read_parquet(out, columns=["_symbol"])["_symbol"].nunique()),
+        "elapsed_sec": round(elapsed, 1),
+    }
 
 
 def list_weekly_symbols(market: str) -> list[str]:
