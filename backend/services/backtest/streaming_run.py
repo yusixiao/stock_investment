@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 
 from config import BUNDLE_GRANULARITY
-from services.backtest.analyzer import compute_metrics, pair_round_trips
 from services.backtest.engine import BacktestEngine
 from services.backtest.streaming import StreamingWindowProvider
 
@@ -64,17 +63,28 @@ def streaming_run(strategy, symbols, start_date, end_date) -> dict:
         )
 
         last_result = eng.run(initial_state=state)
-        last_engine = eng
         state = eng.final_state
         logger.info(
             "streaming window %d/%d done: %s..%s trades=%d equity_pts=%d",
             i, len(windows), w.period_start_date, w.period_end_date,
             len(last_result["raw_trades"]), len(last_result["equity_curve"]),
         )
+        # 窗口生命周期(2026-12-30 服务器 OOM 修复):eng 持有本窗全部数据
+        # (MarketData._period_cache/_ohlc_arrays/_indicator_arrays + 静态表),
+        # 不 del 则下一窗装配时叠加 → 2.4G+ 触顶。last_engine 改为持有
+        # 引擎级轻引用(仅 end_prices 计算所需的市场元数据)。
+        last_engine_ref = {
+            "dates": provider.dates,
+            "symbols": list(parts["stock_data"].keys()),
+        }
+        del eng, parts, last_result
+        import gc as _gc
 
-    assert last_result is not None
+        _gc.collect()
+
+    assert state is not None
     # 窗口 result 的 metrics 只覆盖末窗 → 用累积 equity_curve + all_trades 重算
-    from services.backtest.analyzer import compute_metrics
+    from services.backtest.analyzer import compute_metrics, pair_round_trips
 
     broker = state["broker"]
     final = {
@@ -84,7 +94,7 @@ def streaming_run(strategy, symbols, start_date, end_date) -> dict:
         "equity_curve": state["equity_curve"],
         "trades": pair_round_trips(broker.all_trades),
         "raw_trades": broker.all_trades,
-        "end_prices": _end_prices(last_engine._market_data, broker),
+        "end_prices": _end_prices_from_symbols(last_engine_ref, broker),
         "streaming": {
             "windows": len(windows),
             "start": windows[0].period_start_date,
@@ -95,16 +105,36 @@ def streaming_run(strategy, symbols, start_date, end_date) -> dict:
     return final
 
 
-def _end_prices(market_data, broker) -> dict[str, float]:
+def _end_prices_from_symbols(last_engine_ref, broker) -> dict[str, float]:
+    """末交易日收盘价:end_prices 只在最后窗数据尚在内存时可直接取;
+    流式模式下窗口已释放,回退为读周线单文件最后一行(等价语义)。"""
+    from services.market_data.updaters.weekly_builder import weekly_dir
+
     out: dict[str, float] = {}
+    d = weekly_dir("A")
     for t in broker.all_trades:
         sym = t["symbol"]
         if sym in out:
             continue
-        bar = market_data.get_bar_at(sym, len(market_data.dates) - 1, strict=False)
-        if bar is not None:
-            out[sym] = float(bar["close"])
+        f = d / f"{sym}.parquet"
+        if not f.exists():
+            continue
+        try:
+            df = pd_read_last_close(f)
+            if df is not None:
+                out[sym] = df
+        except Exception:  # noqa: BLE001
+            continue
     return out
+
+
+def pd_read_last_close(f):
+    import pandas as pd
+
+    df = pd.read_parquet(f, columns=["date", "close"])
+    if df.empty:
+        return None
+    return float(df.sort_values("date")["close"].iloc[-1])
 
 
 def _resident_dividends(symbols):
