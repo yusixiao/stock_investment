@@ -6,13 +6,14 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
-from config import LOG_DIR
+from config import BUNDLE_GRANULARITY, LOG_DIR
 from services.api_utils import safe_json
 from services.backtest import data_cache
 from services.backtest.data_snapshot import create_snapshot
@@ -96,7 +97,11 @@ def aggregate_scan_hits(
 
 def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
                      task_manager: TaskManager | None = None) -> dict:
-    """同步执行一次 full 或 scan，返回引擎原始结果载荷。"""
+    """同步执行一次 full 或 scan，返回引擎原始结果载荷。
+
+    DSA_BUNDLE_MODE=stream(内存受限部署)时走流式路径:不依赖常驻
+    MarketBundle,价格序列按时间窗装配(docs/plans/2026-12-29-weekly-streaming.md)。
+    """
     manager = task_manager or globals()["task_manager"]
     classes = load_strategy_from_file(Path(spec.filepath))
     strategy_cls = next(
@@ -110,6 +115,63 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
 
     strategy = strategy_cls(param_overrides=spec.params)
     data_market = resolve_data_market(spec.market)
+
+    if os.getenv("DSA_BUNDLE_MODE", "resident") == "stream":
+        if data_market != "A" or BUNDLE_GRANULARITY != "weekly":
+            raise RuntimeError(
+                "stream 模式当前仅支持 A 股 weekly bundle(低内存部署范围)"
+            )
+        if task_id is not None:
+            manager.update_progress(task_id, 0, 0, "流式窗口装配中...")
+        if spec.mode is ExecutionMode.SCAN:
+            from services.backtest.streaming_scan import streaming_scan
+
+            scan_result = streaming_scan(
+                strategy, spec.symbols, spec.start_date, spec.end_date, data_market
+            )
+            data_latest_date = ""
+            for frame in scan_result["_last_stock_data"].values():
+                if frame is not None and not frame.empty:
+                    latest = str(frame["date"].iloc[-1])
+                    data_latest_date = max(data_latest_date, latest)
+            return {
+                "hits": aggregate_scan_hits(
+                    scan_result["events"],
+                    scan_result["_last_stock_data"],
+                    spec.market,
+                ),
+                "total_scanned": scan_result["all_symbols_count"],
+                "lookback_used": spec.lookback_used or "custom",
+                "date_range": {"start": spec.start_date, "end": spec.end_date},
+                "data_latest_date": data_latest_date,
+                "strategy_class": spec.strategy_class,
+                "strategy_name": spec.strategy_name or getattr(strategy_cls, "name", None) or spec.strategy_class,
+                "frequency": spec.frequency or getattr(strategy, "frequency", None),
+                "data_context": {
+                    "market": data_market,
+                    "data_as_of": data_latest_date,
+                    "stale": False,
+                    "mode": "stream",
+                },
+                "data_provenance": {
+                    "refresh_id": None,
+                    "generation": None,
+                    "market_version": None,
+                },
+            }
+        from services.backtest.streaming_run import streaming_run
+
+        result = streaming_run(
+            strategy, spec.symbols, spec.start_date, spec.end_date
+        )
+        result["data_context"] = {
+            "market": data_market,
+            "data_as_of": result["equity_curve"][-1]["date"] if result["equity_curve"] else None,
+            "stale": False,
+            "mode": "stream",
+        }
+        return result
+
     bundle = data_cache.get_market(data_market)
     if bundle is None:
         page = "策略雷达" if spec.mode is ExecutionMode.SCAN else "策略回测"
