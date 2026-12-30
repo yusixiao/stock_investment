@@ -72,13 +72,20 @@ async def lifespan(app: FastAPI):
     init_stock_index()
 
     # 启动后异步预加载 A 股 MarketBundle(回测/雷达依赖,不阻塞 lifespan)
-    try:
-        from services.backtest import data_cache
+    # stream 模式(内存受限部署)跳过预载:价格序列按回测请求流式装配,
+    # 常驻层只有财务/分红/指数(~0.5G)。resident 模式保持预载。
+    import os as _os
 
-        data_cache.load_market_async("A")
-        logging.getLogger(__name__).info("A 股 MarketBundle 预加载已在后台启动")
-    except Exception as e:
-        logging.getLogger(__name__).warning(f"MarketBundle 预加载启动失败(忽略): {e}")
+    if _os.getenv("DSA_BUNDLE_MODE", "resident") != "stream":
+        try:
+            from services.backtest import data_cache
+
+            data_cache.load_market_async("A")
+            logging.getLogger(__name__).info("A 股 MarketBundle 预加载已在后台启动")
+        except Exception as e:
+            logging.getLogger(__name__).warning(f"MarketBundle 预加载启动失败(忽略): {e}")
+    else:
+        logging.getLogger(__name__).info("stream 模式:跳过 MarketBundle 预加载(按需流式装配)")
 
     start_scheduler()
     yield
