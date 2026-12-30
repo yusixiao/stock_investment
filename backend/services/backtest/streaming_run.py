@@ -113,6 +113,10 @@ def _resident_dividends(symbols):
     return _load_dividend("A", symbols)
 
 
+# 流式财务预取:走 DuckDB 统一查询入口(铁律:数据只能从 DuckDB 读)。
+# query_periodic_report_bulk 已内置分批 fetch(500 只/批,峰值 ~0.3G,
+# 2026-12-29 全量 4 表实测 14s/1.36G),不再需要 lite 直读绕行。
+
 def _resident_financial(symbols, kind: str):
     from services.backtest.data_cache import (
         _load_balance,

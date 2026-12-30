@@ -101,7 +101,12 @@ def build_financial_lite(market: str = "A") -> dict[str, dict]:
             for col in cols:
                 src = aliases.get(col, col)
                 if src in df.columns:
-                    series[col] = df[src]
+                    # object 列(baostock 对部分行业全 NaN)转数值,与视图
+                    # union_by_name 推断的 Int32/DOUBLE 对齐(2026-12-29)
+                    s = df[src]
+                    if str(s.dtype) == "object":
+                        s = pd.to_numeric(s, errors="coerce")
+                    series[col] = s
                 else:
                     missing.add(col)
                     series[col] = pd.Series([None] * len(df), dtype="float64")

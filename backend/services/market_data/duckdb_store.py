@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 MARKETS = ["A", "HK", "US"]
 FINANCIAL_TYPES = ["income", "balance", "cashflow", "indicator"]
 
+# bulk 查询分批大小(fetchdf 单次物化行数控制,2026-12-29)
+_BULK_BATCH_SIZE = 500
+
 # 低内存部署模式(DSA_BUNDLE_START_DATE 设置即生效):
 # 跳过财务 4 表 + periodic_report 的 union_by_name 大视图(5858 文件 schema
 # 不齐,合并 schema 需读全部 footer,吃 3-4G 内存),data_cache 财务加载
@@ -1144,15 +1147,41 @@ class DuckDBStore:
                 return {}
             cols = self._PERIODIC_COLS[fin_type]
             select = ", ".join(["_symbol", "REPORT_DATE"] + cols)
-            params: list = []
-            where = ""
-            if symbols:
-                placeholders = ",".join(["?"] * len(symbols))
-                where = f"WHERE _symbol IN ({placeholders})"
-                params.extend(symbols)
-            sql = f"SELECT {select} FROM {view} {where} ORDER BY _symbol, REPORT_DATE"
-            df = self._conn.execute(sql, params).fetchdf()
-            return self._bulk_split(df, sort_col="REPORT_DATE")
+
+            # 全市场场景分批 fetch(2026-12-29):单次 fetchdf 全量物化
+            # (55 万行 × 15 列)尖峰 2-3G,是 2.5G 容器 OOM 主因之一。
+            # 500 只/批的 IN 子句让每次 fetchdf 只物化 ~10 万行,批间释放;
+            # SQL 语义与返回结构不变。symbols=None 时先取 universe 清单。
+            out: dict[str, pd.DataFrame] = {}
+            batches: list[Optional[list[str]]]
+            if symbols is None:
+                universe = self._conn.execute(
+                    f"SELECT DISTINCT _symbol FROM {view} ORDER BY _symbol"
+                ).fetchdf()["_symbol"].tolist()
+                batches = [
+                    universe[i : i + _BULK_BATCH_SIZE]
+                    for i in range(0, len(universe), _BULK_BATCH_SIZE)
+                ]
+            else:
+                batches = [symbols]
+
+            for batch in batches:
+                params: list = []
+                where = ""
+                if batch is not None and batch != symbols:
+                    placeholders = ",".join(["?"] * len(batch))
+                    where = f"WHERE _symbol IN ({placeholders})"
+                    params.extend(batch)
+                elif symbols is not None:
+                    placeholders = ",".join(["?"] * len(symbols))
+                    where = f"WHERE _symbol IN ({placeholders})"
+                    params.extend(symbols)
+                sql = f"SELECT {select} FROM {view} {where} ORDER BY _symbol, REPORT_DATE"
+                df = self._conn.execute(sql, params).fetchdf()
+                if df.empty:
+                    continue
+                out.update(self._bulk_split(df, sort_col="REPORT_DATE"))
+            return out
 
     def search_symbols(self, market: str, pattern: str) -> list[str]:
         """模糊搜索股票代码"""
