@@ -36,13 +36,17 @@ def streaming_run(strategy, symbols, start_date, end_date) -> dict:
 
     state: dict | None = None
     last_result: dict | None = None
-    last_engine: BacktestEngine | None = None
     # 常驻层只加载一次(财务/分红是随机回溯数据,跨窗复用;每窗重拉 = 5×40s 浪费)
     resident_div = _resident_dividends(provider.symbols)
     resident_fin = {
         kind: _resident_financial(provider.symbols, kind)
         for kind in ("financial", "balance", "cashflow", "income")
     }
+    # 决策日志:stream 模式开启(screen skip 原因排查依赖 strategy.screen.skip)
+    from config import LOG_DIR as _LOG_DIR
+
+    log_dir = _LOG_DIR / "streaming" / f"{start_date}_{end_date}".replace(":", "")
+    log_dir.mkdir(parents=True, exist_ok=True)
     for i, w in enumerate(windows, 1):
         parts = provider.load_window(w)
         eng = BacktestEngine(
@@ -58,7 +62,8 @@ def streaming_run(strategy, symbols, start_date, end_date) -> dict:
             monthly_data=parts["monthly_data"],
             iter_start=w.iter_start_idx,
             iter_end=w.iter_end_idx,
-            enable_decision_log=False,
+            enable_decision_log=True,
+            log_dir=log_dir,
             dates_override=provider.dates,
         )
 
