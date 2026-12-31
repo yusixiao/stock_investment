@@ -143,6 +143,7 @@ def _norm(r: dict) -> str:
         "metrics": r["metrics"],
         "equity_curve": r["equity_curve"],
         "raw_trades": r["raw_trades"],
+        "end_prices": r.get("end_prices", {}),
     }
     return json.dumps(payload, sort_keys=True, default=str)
 

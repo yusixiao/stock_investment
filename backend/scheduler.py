@@ -130,9 +130,9 @@ def _refresh_financial_lite(markets):
     A 股专用(HK/US 财务不在低内存部署范围)。非轻量模式 no-op。
     """
     import logging
-    import os as _os
+    from config import DEPLOY
 
-    if not _os.getenv("DSA_BUNDLE_START_DATE"):
+    if not DEPLOY.bundle_trim_date:
         return
     if "A" not in [m.upper() for m in markets]:
         return

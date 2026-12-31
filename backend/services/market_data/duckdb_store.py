@@ -4,7 +4,6 @@ DuckDB 查询层 — 直接用 read_parquet() 查询现有 parquet 文件，不�
 """
 
 import logging
-import os
 import threading
 from pathlib import Path
 from typing import Optional
@@ -12,7 +11,7 @@ from typing import Optional
 import duckdb
 import pandas as pd
 
-from config import MARKET_DIR
+from config import DEPLOY, MARKET_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -26,15 +25,16 @@ _BULK_BATCH_SIZE = 500
 # 跳过财务 4 表 + periodic_report 的 union_by_name 大视图(5858 文件 schema
 # 不齐,合并 schema 需读全部 footer,吃 3-4G 内存),data_cache 财务加载
 # 改走逐文件 pandas 路径(query_financial_file_bulk)。
-LIGHTWEIGHT_MODE = bool(os.getenv("DSA_BUNDLE_START_DATE"))
+LIGHTWEIGHT_MODE = DEPLOY.lightweight_views
 
 
 class DuckDBStore:
     def __init__(self, db_path: str = ":memory:"):
         self._conn = duckdb.connect(db_path)
-        # 低内存部署:DSA_DUCKDB_MEMORY_LIMIT(如 "1GB")限制 DuckDB 缓冲/哈希内存,
-        # 防止大查询(全市场 ASOF/QUALIFY)在小内存机器上挤爆进程。未设置不生效。
-        _mem_limit = os.getenv("DSA_DUCKDB_MEMORY_LIMIT")
+        # 低内存部署:DEPLOY.duckdb_memory_limit(DSA_DUCKDB_MEMORY_LIMIT,
+        # 如 "1GB")限制 DuckDB 缓冲/哈希内存,防止大查询(全市场
+        # ASOF/QUALIFY)在小内存机器上挤爆进程。未设置不生效。
+        _mem_limit = DEPLOY.duckdb_memory_limit
         if _mem_limit:
             self._conn.execute(f"SET memory_limit='{_mem_limit}'")
         # DuckDB 单连接非线程安全:多线程并发 execute 会让 cursor 状态相互踩坏,
@@ -642,6 +642,40 @@ class DuckDBStore:
         return {
             row["_symbol"]: (float(row["close"]), str(row["quote_date"]))
             for _, row in frame.iterrows()
+        }
+
+    def query_hk_connect_snapshot(self, board_code: str | None = None) -> dict:
+        """港股通最新快照:{codes(升序), count, as_of_date}。
+
+        语义与 updater.get_latest_hk_connect_codes 一致:board 过滤(可选)
+        后取 max(as_of_date) 当日的成分股。路由等消费方必须经本方法访问
+        membership parquet,禁止 pandas 直读(ADR-0002;数据文件访问权
+        属于 store 视图层)。"""
+        path = MARKET_DIR / "HK" / "membership" / "hk_connect.parquet"
+        empty = {"codes": [], "count": 0, "as_of_date": None}
+        if not path.exists():
+            return empty
+        p = str(path)
+        board_clause = " AND board = ?" if board_code else ""
+        board_params: list = [board_code] if board_code else []
+        latest_frame = self.query(
+            f"SELECT MAX(CAST(as_of_date AS DATE)) AS d FROM read_parquet('{p}') "
+            "WHERE 1=1" + board_clause,
+            board_params,
+        )
+        latest = latest_frame.iloc[0]["d"] if not latest_frame.empty else None
+        if latest is None or pd.isna(latest):
+            return empty
+        frame = self.query(
+            f"SELECT code FROM read_parquet('{p}') "
+            f"WHERE CAST(as_of_date AS DATE) = CAST(? AS DATE)" + board_clause,
+            [latest] + board_params,
+        )
+        codes = sorted(frame["code"].astype(str).tolist())
+        return {
+            "codes": codes,
+            "count": len(codes),
+            "as_of_date": pd.Timestamp(latest).strftime("%Y-%m-%d"),
         }
 
     def previous_trading_date(self, market: str, before_date: str) -> str | None:

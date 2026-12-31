@@ -18,10 +18,10 @@
 
 from __future__ import annotations
 
-import os
-
 import numpy as np
 import pandas as pd
+
+from config import DEPLOY
 
 from services.market_data.indicator_semantics import (
     DEFAULT_MACD_PARAMS,
@@ -98,7 +98,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     # 低内存部署(DSA_BUNDLE_FLOAT32=1):OHLCV 已降 float32,
     # 指标列同样降精度(指标列占比 > 50%,不降则开关失效)。
     # float32 对 MA/MACD 的相对误差 ~1e-7,远小于策略阈值粒度,不影响选股结果。
-    if os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1":
+    if DEPLOY.float32:
         for col in out.columns:
             if col != "date" and str(out[col].dtype) == "float64":
                 out[col] = out[col].astype("float32")

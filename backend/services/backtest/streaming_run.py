@@ -58,7 +58,7 @@ def streaming_run(strategy, symbols, start_date, end_date, granularity: str = "w
         return result, eng.final_state
 
     driver = StreamingDriver(provider, strategy)
-    _last_result, last_parts, state = driver.drive(
+    _unused_result, last_parts, state = driver.drive(
         windows, _exec_window, log_dir=log_dir
     )
 
@@ -75,44 +75,36 @@ def streaming_run(strategy, symbols, start_date, end_date, granularity: str = "w
         "equity_curve": state["equity_curve"],
         "trades": pair_round_trips(broker.all_trades),
         "raw_trades": broker.all_trades,
-        "end_prices": _end_prices_from_symbols(broker.all_trades),
+        "end_prices": _end_prices_from_window(
+            last_parts["stock_data"],
+            windows[-1].period_end_date,
+            {t["symbol"] for t in broker.all_trades},
+        ),
         "streaming": {
             "windows": len(windows),
             "start": windows[0].period_start_date,
             "end": windows[-1].period_end_date,
         },
     }
-    final.pop("data_context", None)
     return final
 
 
-def _end_prices_from_symbols(all_trades) -> dict[str, float]:
-    """末交易日收盘价:流式模式下窗口已释放,回退为读周线单文件最后一行
-    (与 resident 末窗内存取价等价语义;逐 trade symbol 去重读文件)。"""
-    from services.market_data.updaters.weekly_builder import weekly_dir
+def _end_prices_from_window(
+    last_stock: dict, iter_end_date: str, traded_symbols: set
+) -> dict[str, float]:
+    """末交易日收盘价(与 resident engine.run() 同源同语义:iter_end 当日
+    bar 的 close,strict=False 回退最近交易日)。
 
+    从仍驻内存的末窗 qfq stock_data 直接取 —— 运行时不再读周线 parquet
+    文件(R3-S3 修复 ADR-0002 运行时旁路;旧实现读文件末行,当回测窗口
+    早于数据集末尾时与 resident 存在偏差)。traded symbol 不在末窗数据
+    (如已退市)时跳过,与 engine 的 bar=None 分支一致。"""
     out: dict[str, float] = {}
-    d = weekly_dir("A")
-    for t in all_trades:
-        sym = t["symbol"]
-        if sym in out:
+    for sym in traded_symbols:
+        df = last_stock.get(sym)
+        if df is None or df.empty:
             continue
-        f = d / f"{sym}.parquet"
-        if not f.exists():
-            continue
-        try:
-            close = pd_read_last_close(f)
-            if close is not None:
-                out[sym] = close
-        except Exception:  # noqa: BLE001
-            continue
+        sub = df[df["date"] <= iter_end_date]
+        if len(sub):
+            out[sym] = float(sub["close"].iloc[-1])
     return out
-
-
-def pd_read_last_close(f):
-    import pandas as pd
-
-    df = pd.read_parquet(f, columns=["date", "close"])
-    if df.empty:
-        return None
-    return float(df.sort_values("date")["close"].iloc[-1])

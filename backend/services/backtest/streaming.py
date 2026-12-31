@@ -20,13 +20,12 @@
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
-from config import MARKET_DIR
+from config import DEPLOY, MARKET_DIR
 import services.backtest.data_assembly as DataAssembly
 from services.market_data.updaters.weekly_builder import (
     load_dates_index,
@@ -35,11 +34,12 @@ from services.market_data.updaters.weekly_builder import (
 
 logger = logging.getLogger(__name__)
 
-STREAM_WINDOW_WEEKS = int(os.getenv("DSA_STREAM_WINDOW_WEEKS", "52"))
-STREAM_WARMUP_WEEKS = max(int(os.getenv("DSA_STREAM_WARMUP_WEEKS", "60")), 1)
-STREAM_BATCH_SIZE = int(os.getenv("DSA_STREAM_BATCH_SIZE", "500"))
+# 流式窗参数(R3-S1:解析收敛 config.DeployConfig,此处仅别名)
+STREAM_WINDOW_WEEKS = DEPLOY.stream_window_weeks
+STREAM_WARMUP_WEEKS = DEPLOY.stream_warmup_weeks
+STREAM_BATCH_SIZE = DEPLOY.stream_batch_size
 # daily 粒度:窗长(交易日)与默认缓冲可由策略 max_lookback_periods 覆盖
-STREAM_WINDOW_DAYS = int(os.getenv("DSA_STREAM_WINDOW_DAYS", "250"))
+STREAM_WINDOW_DAYS = DEPLOY.stream_window_days
 
 
 @dataclass
@@ -308,15 +308,8 @@ class StreamingWindowProvider:
 
 
 # ---------- 装配委托 DataAssembly(单一实现;CONTEXT.md「DataAssembly」) ----------
-
-from services.backtest.data_assembly import (  # noqa: E402
-    BULK_BATCH_SIZE as _DA_BATCH_SIZE,
-    FLOAT32_COLUMNS as _FLOAT32_COLS,
-    VALUATION_FLOAT32_COLUMNS as _VAL_COLS,
-    downcast_float_columns as _downcast,
-)
-
-_BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
+# 窗口装配的批量查询/指标计算/聚合均直接调用 DataAssembly(见上方各方法),
+# 此处不再保留别名导入(曾为死代码,R3 评审 S4 移除)。
 
 
 def _compute_indicators_batched(stock: dict[str, pd.DataFrame]) -> None:

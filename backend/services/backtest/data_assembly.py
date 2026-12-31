@@ -17,20 +17,21 @@ from __future__ import annotations
 
 import gc
 import logging
-import os
 
 import pandas as pd
 
-from config import MARKET_DIR
+from config import DEPLOY, MARKET_DIR
 from services.market_data.duckdb_store import get_store
 from services.market_data.stock_data import aggregate_kline
 
 logger = logging.getLogger(__name__)
 
-# ---------- 部署开关(单一解析点,其他模块 import 这里) ----------
+# ---------- 部署开关(消费 config.DeployConfig 单一解析点,R3-S1) ----------
+# 旧名保留为别名兼容(消费方 BUNDLE_START_DATE/BUNDLE_FLOAT32 引用不动);
+# 新代码直接用 config.DEPLOY 的具名字段。
 
-BUNDLE_START_DATE = os.getenv("DSA_BUNDLE_START_DATE") or None
-BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
+BUNDLE_START_DATE = DEPLOY.bundle_trim_date
+BUNDLE_FLOAT32 = DEPLOY.float32
 BULK_BATCH_SIZE = 500
 
 FLOAT32_COLUMNS = ("open", "high", "low", "close", "volume", "amount")

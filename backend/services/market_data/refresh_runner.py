@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,16 +11,16 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from config import PORTFOLIO_DB
+from config import DEPLOY, PORTFOLIO_DB
 from services.market_data.refresh_state import RefreshStateStore
 
 logger = logging.getLogger(__name__)
 MARKETS = ("A", "HK", "US")
 
-# 低内存部署开关:跳过 HK/US 的 data_cache 常驻重建(见 data_cache.py 同名开关)
-_SKIP_HKUS_CACHE = (
-    os.getenv("DSA_BUNDLE_SKIP_HKUS", "0") == "1" and os.getenv("DSA_BUNDLE_MARKETS", "A").upper() == "A"
-)
+# 低内存部署开关(DSA_BUNDLE_SKIP_HKUS=1,解析收敛 config.DeployConfig):
+# HK/US 只更新源数据 + 视图,跳过 data_cache 常驻重建(此前注释指向的
+# "data_cache.py 同名开关"不存在 —— R3-S11 顺带修正注释漂移)
+_SKIP_HKUS_CACHE = DEPLOY.skip_hkus and DEPLOY.markets == "A"
 
 
 def _cache_rebuild_skipped(market: str) -> bool:

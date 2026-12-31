@@ -24,29 +24,15 @@ class RefreshRequest(BaseModel):
 
 @router.get("")
 def list_hk_connect(board_code: str | None = None):
-    """返回最新快照的港股通成分股 code 列表。"""
-    from services.market_data.updaters.hk_connect_updater import _parquet_path, get_latest_hk_connect_codes
+    """返回最新快照的港股通成分股 code 列表(经 DuckDBStore,ADR-0002)。"""
+    from services.market_data.duckdb_store import get_store
 
-    codes = sorted(get_latest_hk_connect_codes(board_code=board_code))
-    path = _parquet_path()
-    as_of = None
-    if path.exists():
-        try:
-            import pandas as pd
-
-            df = pd.read_parquet(path)
-            if board_code:
-                df = df[df["board"] == board_code]
-            if len(df):
-                as_of = str(df["as_of_date"].max())
-        except Exception as e:
-            logger.warning("list_hk_connect: 读快照日期失败: %s", e)
-
+    snap = get_store().query_hk_connect_snapshot(board_code)
     return {
-        "count": len(codes),
-        "as_of_date": as_of,
+        "count": snap["count"],
+        "as_of_date": snap["as_of_date"],
         "board_code": board_code or "ALL",
-        "codes": codes,
+        "codes": snap["codes"],
     }
 
 

@@ -13,7 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
-from config import BUNDLE_GRANULARITY, LOG_DIR
+from config import DEPLOY, LOG_DIR
 from services.api_utils import safe_json
 from services.backtest import data_cache
 from services.backtest.data_snapshot import create_snapshot
@@ -116,14 +116,14 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
     strategy = strategy_cls(param_overrides=spec.params)
     data_market = resolve_data_market(spec.market)
 
-    if os.getenv("DSA_BUNDLE_MODE", "resident") == "stream":
+    if DEPLOY.mode == "stream":
         if data_market != "A":
             raise RuntimeError("stream 模式当前仅支持 A 股(低内存部署范围)")
         # 数据粒度(2026-12-30 二期):stream 模式下回测数据底座由
         # DSA_STREAM_GRANULARITY 决定(weekly=物化周线 / daily=日线 parquet),
-        # 与 BUNDLE_GRANULARITY(调度器重建粒度)解耦:weekly 部署也可以
+        # 与 bundle_granularity(调度器重建粒度)解耦:weekly 部署也可以
         # 发起 daily 粒度回测(daily parquet 同步落盘时)。
-        stream_granularity = os.getenv("DSA_STREAM_GRANULARITY", BUNDLE_GRANULARITY).lower()
+        stream_granularity = DEPLOY.stream_granularity
         if stream_granularity not in ("weekly", "daily"):
             raise RuntimeError(f"unsupported DSA_STREAM_GRANULARITY: {stream_granularity}")
         if task_id is not None:
@@ -135,17 +135,9 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
                 strategy, spec.symbols, spec.start_date, spec.end_date, data_market,
                 granularity=stream_granularity,
             )
-            data_latest_date = ""
-            for frame in scan_result["_last_stock_data"].values():
-                if frame is not None and not frame.empty:
-                    latest = str(frame["date"].iloc[-1])
-                    data_latest_date = max(data_latest_date, latest)
+            data_latest_date = scan_result["data_latest_date"]
             return {
-                "hits": aggregate_scan_hits(
-                    scan_result["events"],
-                    scan_result["_last_stock_data"],
-                    spec.market,
-                ),
+                "hits": scan_result["hits"],
                 "total_scanned": scan_result["all_symbols_count"],
                 "lookback_used": spec.lookback_used or "custom",
                 "date_range": {"start": spec.start_date, "end": spec.end_date},

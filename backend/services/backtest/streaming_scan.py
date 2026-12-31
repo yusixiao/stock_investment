@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import logging
 
-from services.backtest.execution import aggregate_scan_hits
 from services.backtest.streaming import StreamingWindowProvider
 from services.backtest.streaming_driver import StreamingDriver
 
@@ -63,23 +62,20 @@ def streaming_scan(
     )
 
     assert last_parts is not None
+    last_stock = last_parts["stock_data"]
+    # 末窗最新交易日(公共契约;替代旧的 _last_stock_data 私有键遍历)
+    data_latest_date = ""
+    for frame in last_stock.values():
+        if frame is not None and not frame.empty:
+            data_latest_date = max(data_latest_date, str(frame["date"].iloc[-1]))
+    # 函数内 import:execution 也在运行时延迟 import 本模块(断循环依赖)
+    from services.backtest.execution import aggregate_scan_hits
+
     return {
         "events": events,
         "dates": all_dates,
         "all_symbols_count": all_symbols_count,
-        "_last_stock_data": last_parts["stock_data"],
+        # hits 在 scan 驱动器内一次聚合(消费方不再各自 aggregate + 钻私有键)
+        "hits": aggregate_scan_hits(events, last_stock, market),
+        "data_latest_date": data_latest_date,
     }
-
-
-def streaming_scan_hits(
-    strategy,
-    symbols: list[str] | None,
-    start_date: str,
-    end_date: str,
-    market: str = "A",
-) -> list[dict]:
-    """streaming_scan + aggregate_scan_hits 一步到位(公共 hits 载荷)。"""
-    result = streaming_scan(strategy, symbols, start_date, end_date, market)
-    return aggregate_scan_hits(
-        result["events"], result["_last_stock_data"], market
-    )

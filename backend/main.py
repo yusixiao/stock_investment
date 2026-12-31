@@ -74,9 +74,9 @@ async def lifespan(app: FastAPI):
     # 启动后异步预加载 A 股 MarketBundle(回测/雷达依赖,不阻塞 lifespan)
     # stream 模式(内存受限部署)跳过预载:价格序列按回测请求流式装配,
     # 常驻层只有财务/分红/指数(~0.5G)。resident 模式保持预载。
-    import os as _os
+    from config import DEPLOY
 
-    if _os.getenv("DSA_BUNDLE_MODE", "resident") != "stream":
+    if DEPLOY.mode != "stream":
         try:
             from services.backtest import data_cache
 
