@@ -88,7 +88,14 @@ async def lifespan(app: FastAPI):
         logging.getLogger(__name__).info("stream 模式:跳过 MarketBundle 预加载(按需流式装配)")
 
     start_scheduler()
-    yield
+
+    # MCP(AGENTS.md「产品定位」):确定性核心的 Agent 工具面,挂在 /mcp。
+    # session_manager 生命周期由主 lifespan 驱动(挂载的子 app 不会自动生效)。
+    from backend.mcp_server import mcp as mcp_server
+
+    app.mount("/mcp", mcp_server.streamable_http_app())
+    async with mcp_server.session_manager.run():
+        yield
     shutdown_scheduler()
     shutdown_duckdb()
 

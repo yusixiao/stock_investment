@@ -51,14 +51,37 @@ REMOVED_EXACT_ROUTES = {
 }
 
 
+def _api_route_paths() -> set[str]:
+    """收集 /api/ 前缀路由(fastapi>=0.162 把 include 的 router 包成
+    _IncludedRouter,真实路由在 include_context.included_router.routes;
+    递归展开,mount 等无 path 节点跳过)。"""
+    paths: set[str] = set()
+
+    def _walk(routes) -> None:
+        for route in routes:
+            path = getattr(route, "path", None)
+            if path is not None:
+                if str(path).startswith("/api/"):
+                    paths.add(str(path))
+                continue
+            included = getattr(
+                getattr(route, "include_context", None), "included_router", None
+            )
+            if included is not None:
+                _walk(getattr(included, "routes", []))
+
+    _walk(app.routes)
+    return paths
+
+
 def test_backtest_platform_route_surface_whitelists_retained_api_paths():
-    api_paths = {route.path for route in app.routes if route.path.startswith("/api/")}
+    api_paths = _api_route_paths()
 
     assert api_paths == RETAINED_API_PATHS
 
 
 def test_backtest_platform_route_surface_excludes_removed_product_routes():
-    api_paths = {route.path for route in app.routes if route.path.startswith("/api/")}
+    api_paths = _api_route_paths()
 
     assert api_paths.isdisjoint(REMOVED_EXACT_ROUTES)
     for prefix in REMOVED_ROUTE_PREFIXES:
