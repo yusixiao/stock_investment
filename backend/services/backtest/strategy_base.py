@@ -73,6 +73,11 @@ class Strategy:
     frequency: str = "daily"
     frequency_overridable: bool = False
     settings: dict = {}
+    # 流式回测声明(docs/plans/2026-12-29-weekly-streaming.md):
+    # 策略在当前 frequency 粒度下的最大回看周期数(如 daily 粒度=交易日,
+    # weekly=周)。流式 driver 用它定窗口预热缓冲,不做全局最大值。
+    # 常驻(resident)模式不消费此字段,仅流式装配用。
+    max_lookback_periods: int = 60
 
     def __init__(self, param_overrides: dict = None):
         self.p = ParamAccessor(self.params, overrides=param_overrides)

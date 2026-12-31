@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 
-from config import BUNDLE_GRANULARITY
 from services.backtest.execution import aggregate_scan_hits
 from services.backtest.streaming import StreamingWindowProvider
 
@@ -21,12 +20,16 @@ def streaming_scan(
     start_date: str,
     end_date: str,
     market: str = "A",
+    granularity: str = "weekly",
 ) -> dict:
     """分窗跑 run_scan,聚合 events;返回与 resident scan 同构的 events/dates。"""
-    if BUNDLE_GRANULARITY != "weekly":
-        raise ValueError("streaming_scan requires weekly bundle mode")
-    provider = StreamingWindowProvider(market, symbols=symbols)
-    windows = provider.plan_windows(start_date, end_date, frequency=strategy.frequency)
+    provider = StreamingWindowProvider(market, symbols=symbols, granularity=granularity)
+    windows = provider.plan_windows(
+        start_date,
+        end_date,
+        frequency=strategy.frequency,
+        max_lookback_periods=getattr(strategy, "max_lookback_periods", 60),
+    )
     if not windows:
         raise ValueError(f"streaming_scan: no window in [{start_date}, {end_date}]")
 

@@ -11,26 +11,35 @@ from __future__ import annotations
 
 import logging
 
-from config import BUNDLE_GRANULARITY
 from services.backtest.engine import BacktestEngine
 from services.backtest.streaming import StreamingWindowProvider
 
 logger = logging.getLogger(__name__)
 
 
-def streaming_run(strategy, symbols, start_date, end_date) -> dict:
-    """流式跑一个完整回测窗口(weekly 粒度,周线模式限定)。
+def streaming_run(strategy, symbols, start_date, end_date, granularity: str = "weekly") -> dict:
+    """流式跑一个完整回测窗口(weekly/daily 粒度可选)。
 
     - 常驻层(财务/分红/指数)由 data_cache resident 路径提供;
     - 价格序列按 StreamingWindowProvider 装配窗口,跑完释放;
     - 跨窗状态经 engine.initial_state/final_state 传递。
     返回结构与 BacktestEngine.run() 相同(metrics/equity_curve/trades/...),
     数据由最终窗的状态聚合。
+
+    granularity:
+    - "weekly":数据底座 = 物化周线,要求 BUNDLE_GRANULARITY=weekly
+      (周线引擎模式)。
+    - "daily":数据底座 = 日线 parquet,时间轴 = 日线并集;resident 常驻
+      模式亦可调用(daily 常驻 bundle 在大内存机器可用,流式在小内存机器
+      可用 —— 两种模式都能跑 daily 回测,结果逐字节一致为目标)。
     """
-    if BUNDLE_GRANULARITY != "weekly":
-        raise ValueError("streaming_run requires weekly bundle mode")
-    provider = StreamingWindowProvider("A", symbols=symbols)
-    windows = provider.plan_windows(start_date, end_date, frequency=strategy.frequency)
+    provider = StreamingWindowProvider("A", symbols=symbols, granularity=granularity)
+    windows = provider.plan_windows(
+        start_date,
+        end_date,
+        frequency=strategy.frequency,
+        max_lookback_periods=getattr(strategy, "max_lookback_periods", 60),
+    )
     if not windows:
         raise ValueError(f"streaming: no window in [{start_date}, {end_date}]")
 

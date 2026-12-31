@@ -117,17 +117,23 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
     data_market = resolve_data_market(spec.market)
 
     if os.getenv("DSA_BUNDLE_MODE", "resident") == "stream":
-        if data_market != "A" or BUNDLE_GRANULARITY != "weekly":
-            raise RuntimeError(
-                "stream 模式当前仅支持 A 股 weekly bundle(低内存部署范围)"
-            )
+        if data_market != "A":
+            raise RuntimeError("stream 模式当前仅支持 A 股(低内存部署范围)")
+        # 数据粒度(2026-12-30 二期):stream 模式下回测数据底座由
+        # DSA_STREAM_GRANULARITY 决定(weekly=物化周线 / daily=日线 parquet),
+        # 与 BUNDLE_GRANULARITY(调度器重建粒度)解耦:weekly 部署也可以
+        # 发起 daily 粒度回测(daily parquet 同步落盘时)。
+        stream_granularity = os.getenv("DSA_STREAM_GRANULARITY", BUNDLE_GRANULARITY).lower()
+        if stream_granularity not in ("weekly", "daily"):
+            raise RuntimeError(f"unsupported DSA_STREAM_GRANULARITY: {stream_granularity}")
         if task_id is not None:
-            manager.update_progress(task_id, 0, 0, "流式窗口装配中...")
+            manager.update_progress(task_id, 0, 0, f"流式窗口装配中({stream_granularity})...")
         if spec.mode is ExecutionMode.SCAN:
             from services.backtest.streaming_scan import streaming_scan
 
             scan_result = streaming_scan(
-                strategy, spec.symbols, spec.start_date, spec.end_date, data_market
+                strategy, spec.symbols, spec.start_date, spec.end_date, data_market,
+                granularity=stream_granularity,
             )
             data_latest_date = ""
             for frame in scan_result["_last_stock_data"].values():
@@ -162,7 +168,8 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
         from services.backtest.streaming_run import streaming_run
 
         result = streaming_run(
-            strategy, spec.symbols, spec.start_date, spec.end_date
+            strategy, spec.symbols, spec.start_date, spec.end_date,
+            granularity=stream_granularity,
         )
         result["data_context"] = {
             "market": data_market,
