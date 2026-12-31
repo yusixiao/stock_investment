@@ -103,14 +103,15 @@ def _circulating():
 
 
 def _dividends():
-    """分红事件全量(baostock;A股 ~5100 只有分红史,单 session 复用)。"""
-    from backend.adapters.baostock_adapter import BaoStockAdapter
+    """分红事件全量(EastMoney 单接口,f43d1c5 方案 —— BaoStock 的
+    query_dividend_data year='' 实测只回最近一年,不能用)。"""
+    from backend.adapters.eastmoney_adapter import EastMoneyAdapter
     from backend.repositories.market_repo import MarketRepository
     from backend.config import DATA_DIR
     from backend.repositories.base import write_models_as_parquet
     import time
 
-    adapter = BaoStockAdapter()
+    adapter = EastMoneyAdapter()
     repo = MarketRepository(
         DATA_DIR / "market" / "A" / "daily",
         DATA_DIR / "market" / "A" / "adjust_factor",
@@ -118,24 +119,20 @@ def _dividends():
     codes = repo.list_codes()
     div_dir = DATA_DIR / "market" / "A" / "dividend"
     div_dir.mkdir(parents=True, exist_ok=True)
-    adapter.login()
     t0 = time.time()
     written, failed = 0, 0
-    try:
-        for idx, code in enumerate(codes, 1):
-            try:
-                records = adapter.fetch_dividends(code)
-                if records:
-                    write_models_as_parquet(
-                        div_dir / f"{code}.parquet", records, sort_by="date"
-                    )
-                    written += 1
-                if idx % 500 == 0:
-                    print(f"  dividends {idx}/{len(codes)} written={written}")
-            except Exception:
-                failed += 1
-    finally:
-        adapter.logout()
+    for idx, code in enumerate(codes, 1):
+        try:
+            records = adapter.fetch_dividends(code)
+            if records:
+                write_models_as_parquet(
+                    div_dir / f"{code}.parquet", records, sort_by="date"
+                )
+                written += 1
+            if idx % 500 == 0:
+                print(f"  dividends {idx}/{len(codes)} written={written}")
+        except Exception:
+            failed += 1
     return {"written": written, "failed": failed, "elapsed": round(time.time() - t0)}
 
 
