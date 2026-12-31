@@ -1,3 +1,4 @@
+import pandas as pd
 import sqlite3
 from unittest.mock import patch
 
@@ -185,7 +186,11 @@ def test_strategy_monitor_defaults_next_run_date_from_trading_calendar(client):
         (next_monday + timedelta(days=1)).isoformat(),
     ]
     with patch("routers.monitoring.get_monitoring_store") as get_store:
-        get_store.return_value.get_trading_dates.return_value = calendar
+        # R5-W(c):hasattr(get_trading_dates) 死分支已删,mock 走真实
+        # query seam(DuckDBStore 交易日历查询)
+        get_store.return_value.query.return_value = pd.DataFrame(
+            {"trading_date": calendar}
+        )
         response = http.post(
             "/api/v1/monitoring/strategy-monitors",
             json=strategy_payload(next_run_date=None),

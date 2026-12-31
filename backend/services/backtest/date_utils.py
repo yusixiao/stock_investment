@@ -28,6 +28,8 @@ def detect_frequency(date_str: str) -> str:
 
 
 def format_match_date(date_str: str, frequency: str) -> str:
+    """周期归属的展示格式化(W01/Q1 字符串;比较场景用
+    trading_period.period_key —— R5-W(c) 语义锚定)。"""
     dt = _date.fromisoformat(date_str)
     if frequency == "daily":
         return date_str

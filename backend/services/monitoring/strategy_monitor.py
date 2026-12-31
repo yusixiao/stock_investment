@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from services.backtest import execution
+from services.backtest.trading_period import period_key
 from services.monitoring.models import StrategyMonitor
 from services.monitoring.repository import FREQUENCIES, MonitoringRepository
 
@@ -33,21 +34,11 @@ def get_monitoring_connection() -> sqlite3.Connection:
 
 
 def _period_key(frequency: str, value: date) -> tuple[int, ...]:
-    if frequency == "daily":
-        return (value.toordinal(),)
-    if frequency == "weekly":
-        return (value.isocalendar().year, value.isocalendar().week)
-    if frequency == "monthly":
-        return (value.year, value.month)
-    if frequency == "quarterly":
-        return (value.year, (value.month - 1) // 3)
-    raise ValueError(f"invalid frequency: {frequency}")
+    """R5-W(c):period 语义收编 trading_period 单一实现。"""
+    return period_key(frequency, value)
 
 
 def _dates(store: Any, market: str, start: str | None = None, end: str | None = None) -> list[str]:
-    if hasattr(store, "get_trading_dates"):
-        values = store.get_trading_dates(market, start, end)
-        return sorted(str(value)[:10] for value in values)
     # DuckDBStore is intentionally queried through its public query seam; no
     # monitor code reads parquet or invents a calendar.
     frame = store.query(
@@ -56,6 +47,18 @@ def _dates(store: Any, market: str, start: str | None = None, end: str | None = 
     )
     values = [str(value)[:10] for value in frame["trading_date"].tolist()]
     return [value for value in values if (start is None or value >= start) and (end is None or value <= end)]
+
+
+def _iter_period_starts(dates: list[str], frequency: str):
+    """O(n) 单遍产出每个调仓周期的首个交易日(period 首点)。
+
+    取代旧版 _is_due_from_dates 内的全列表扫描(next_run_date 曾 O(n²))。"""
+    prev_key = None
+    for value in dates:
+        key = _period_key(frequency, date.fromisoformat(value))
+        if prev_key is not None and key != prev_key:
+            yield value
+        prev_key = key
 
 
 def _is_due_from_dates(frequency: str, as_of_date: str, dates: list[str]) -> bool:
@@ -82,8 +85,9 @@ def next_run_date(frequency: str, market: str, after_date: str, store: Any) -> s
     if frequency not in FREQUENCIES:
         raise ValueError(f"invalid frequency: {frequency}")
     dates = _dates(store, market)
-    for value in dates:
-        if value > after_date and _is_due_from_dates(frequency, value, dates):
+    # O(n) 单遍(R5-W(c)):period 首点判定不再内嵌全列表扫描(旧 O(n²))
+    for value in _iter_period_starts(dates, frequency):
+        if value > after_date:
             return value
     return None
 
@@ -97,9 +101,16 @@ def initial_run_date(
     anchor = today or date.today().isoformat()
     dates = _dates(store, market)
     comparison = (lambda value: value >= anchor) if frequency == "daily" else (lambda value: value > anchor)
-    candidates = [value for value in dates if comparison(value) and _is_due_from_dates(frequency, value, dates)]
-    if candidates:
-        return candidates[0]
+    if frequency == "daily":
+        # daily:任一 >= anchor 的交易日即可跑(O(n) 直查)
+        for value in dates:
+            if comparison(value):
+                return value
+        return None
+    # O(n) 单遍(R5-W(c)):anchor 之后的第一个 period 首点
+    for value in _iter_period_starts(dates, frequency):
+        if comparison(value):
+            return value
     return None
 
 

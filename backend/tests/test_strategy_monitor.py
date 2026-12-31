@@ -1,6 +1,9 @@
+import re
 import sqlite3
 from datetime import date, timedelta
 import pytest
+
+import pandas as pd
 
 from services.db_schema import init_backtest_tables, init_monitoring_tables
 from services.monitoring.repository import MonitoringRepository
@@ -13,16 +16,17 @@ from services.monitoring.strategy_monitor import (
 
 
 class TradingDateStore:
+    """R5-W(c):hasattr(get_trading_dates) 死分支已删,替身对齐真实
+    DuckDBStore query seam(交易日历 SELECT,market 烘焙在 SQL 内)。"""
+
     def __init__(self, dates):
         self.dates = dates
 
-    def get_trading_dates(self, market, start_date=None, end_date=None):
-        dates = self.dates[market]
-        return [
-            date for date in dates
-            if (start_date is None or date >= start_date)
-            and (end_date is None or date <= end_date)
-        ]
+    def query(self, sql, params=None):
+        m = re.search(r"v_([a-z]+)_daily", sql)
+        market = m.group(1).upper() if m else None
+        dates = self.dates.get(market, [])
+        return pd.DataFrame({"trading_date": dates})
 
 
 def make_connection():

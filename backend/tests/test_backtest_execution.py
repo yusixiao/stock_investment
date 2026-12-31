@@ -76,7 +76,7 @@ def spec():
 
 
 def _patch_adapters(monkeypatch):
-    monkeypatch.setattr(execution, "load_strategy_from_file", lambda path: [FakeStrategy])
+    monkeypatch.setattr(execution, "resolve_strategy_class", lambda path, cls: FakeStrategy)
     monkeypatch.setattr(execution.data_cache, "get_market", lambda market: "bundle")
     monkeypatch.setattr(execution, "create_snapshot", lambda *args, **kwargs: "snapshot")
     monkeypatch.setattr(execution, "BacktestEngine", FakeEngine)
@@ -142,11 +142,11 @@ def test_submit_creates_task_before_strategy_validation_and_persists_failure(mon
     manager = FakeTaskManager([], [], [])
     calls = []
 
-    def missing_strategy(_path):
+    def missing_strategy(_path, _cls):
         calls.append("validate")
         raise FileNotFoundError("missing strategy")
 
-    monkeypatch.setattr(execution, "load_strategy_from_file", missing_strategy)
+    monkeypatch.setattr(execution, "resolve_strategy_class", missing_strategy)
 
     class FakeThread:
         def __init__(self, *, target, daemon):
@@ -216,7 +216,7 @@ def test_submit_monitor_scan_persists_finalized_public_result(monkeypatch, spec)
         generation=3,
         market_version=7,
     )
-    monkeypatch.setattr(execution, "load_strategy_from_file", lambda path: [FakeStrategy])
+    monkeypatch.setattr(execution, "resolve_strategy_class", lambda path, cls: FakeStrategy)
     monkeypatch.setattr(execution.data_cache, "get_market", lambda market: SimpleNamespace(
         stock_data={"000001.SZ": frame}, last_date="2026-08-21"
     ))

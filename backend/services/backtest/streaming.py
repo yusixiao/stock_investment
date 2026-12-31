@@ -199,35 +199,31 @@ class StreamingWindowProvider:
         return result
 
     def _latest_month_start_le(self, idx: int) -> int | None:
-        """idx 之前(含)最近的「月首」在全局轴上的位置(月首个交易日)。"""
-        month = self.dates[idx][:7]
-        for i in range(idx, -1, -1):
-            if self.dates[i][:7] != month:
-                return i + 1 if i + 1 <= idx else None
-            if i == 0:
-                return 0
-        return None
+        """idx 之前(含)最近的「月首」在全局轴上的位置(月首个交易日)。
+
+        R5-W(c):与 _latest_period_start_le("monthly") 同语义,统一走
+        trading_period.period_key 单一判定。"""
+        return self._latest_period_start_le(idx, "monthly")
 
     def _latest_period_start_le(self, idx: int, frequency: str) -> int | None:
         """idx 之前(含)最近 period 首点(调仓周期边界)。
 
         weekly:ISO 周首(周一);monthly:月首;daily:自然日首。
-        切窗点必须落在 period 首点,避免 screener_cache 在 period 中段断裂。"""
+        切窗点必须落在 period 首点,避免 screener_cache 在 period 中段断裂。
+        判定 = 相邻交易日 period_key 不同(trading_period 单一实现;
+        旧版 weekly 只比 ISO week 不比年,跨年周少切一窗的漂移已修正)。"""
         axis = self.dates
         from datetime import date as _d
 
-        cur = _d.fromisoformat(axis[idx][:10])
+        from services.backtest.trading_period import period_key
+
+        cur_key = period_key(frequency, _d.fromisoformat(axis[idx][:10]))
         for i in range(idx, -1, -1):
             d_i = _d.fromisoformat(axis[i][:10])
-            boundary = False
-            if frequency == "monthly":
-                boundary = d_i.month != cur.month or d_i.year != cur.year
-            elif frequency == "weekly":
-                boundary = d_i.isocalendar()[1] != cur.isocalendar()[1]
-            else:  # daily frequency:任何交易日都可以是 period 边界
-                boundary = True
-            if boundary:
+            if period_key(frequency, d_i) != cur_key:
                 return i + 1 if i + 1 <= idx else None
+            if i == 0:
+                return 0
         return 0
 
     # ---------- 窗口装配 ----------
