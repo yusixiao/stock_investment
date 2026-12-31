@@ -261,7 +261,7 @@ class StreamingWindowProvider:
                 )
                 if _BUNDLE_FLOAT32:
                     for df_q in part.values():
-                        _downcast(df_q, _FLOAT32_COLUMNS)
+                        _downcast(df_q, _FLOAT32_COLS)
                 stock.update(part)
                 import gc as _gc
 
@@ -319,68 +319,42 @@ class StreamingWindowProvider:
         }
 
 
-# ---------- 内部工具(与 data_cache 同口径) ----------
+# ---------- 装配委托 DataAssembly(单一实现;CONTEXT.md「DataAssembly」) ----------
 
-_FLOAT32_COLUMNS = ("open", "high", "low", "close", "volume", "amount")
-_VALUATION_FLOAT32_COLUMNS = ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM")
+from services.backtest.data_assembly import (  # noqa: E402
+    BULK_BATCH_SIZE as _DA_BATCH_SIZE,
+    FLOAT32_COLUMNS as _FLOAT32_COLS,
+    VALUATION_FLOAT32_COLUMNS as _VAL_COLS,
+    downcast_float_columns as _downcast,
+    downcast_all_float as _downcast_all,
+)
 
 _BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
 
 
-def _downcast(df: pd.DataFrame, columns) -> pd.DataFrame:
-    for c in columns:
-        if c in df.columns and str(df[c].dtype) == "float64":
-            df[c] = df[c].astype("float32")
-    return df
-
-
 def _compute_indicators_batched(stock: dict[str, pd.DataFrame]) -> None:
-    """分批预算指标 + fp32(每 500 只 collect 一次,控制 fp64 中间态峰值)。"""
-    import gc
+    """分批预算指标 + fp32(委托 DataAssembly;保留流式分批节奏)。"""
+    from services.backtest.data_assembly import compute_indicators_inplace
 
-    from services.backtest.indicators import compute_indicators
-
-    syms = list(stock.keys())
-    for i in range(0, len(syms), STREAM_BATCH_SIZE):
-        for sym in syms[i : i + STREAM_BATCH_SIZE]:
-            stock[sym] = compute_indicators(stock[sym])
-            if _BUNDLE_FLOAT32:
-                for c in stock[sym].columns:
-                    if c != "date" and str(stock[sym][c].dtype) == "float64":
-                        stock[sym][c] = stock[sym][c].astype("float32")
-        gc.collect()
+    compute_indicators_inplace(stock, batch_size=STREAM_BATCH_SIZE)
 
 
 def _aggregate_weekly(
     stock: dict[str, pd.DataFrame]
 ) -> dict[str, pd.DataFrame]:
-    """窗口日线 → 周线聚合(与 resident data_cache._aggregate_and_compute 口径一致)。"""
-    from services.backtest.indicators import compute_indicators
-    from services.market_data.stock_data import aggregate_kline
+    """窗口日线 → 周线聚合(DataAssembly.aggregate_period)。"""
+    from services.backtest.data_assembly import aggregate_period
 
-    weekly: dict[str, pd.DataFrame] = {}
-    for sym, df in stock.items():
-        w = aggregate_kline(df, period="weekly")
-        if w is not None and not w.empty:
-            w = w.sort_values("date").reset_index(drop=True)
-            weekly[sym] = compute_indicators(w)
-    return weekly
+    return aggregate_period(stock, "weekly")
 
 
 def _aggregate_monthly(
     stock: dict[str, pd.DataFrame]
 ) -> dict[str, pd.DataFrame]:
-    """窗口周线 → 月线聚合(与 data_cache weekly 模式口径一致)。"""
-    from services.backtest.indicators import compute_indicators
-    from services.market_data.stock_data import aggregate_kline
+    """窗口日线 → 月线聚合(DataAssembly.aggregate_period)。"""
+    from services.backtest.data_assembly import aggregate_period
 
-    monthly: dict[str, pd.DataFrame] = {}
-    for sym, df in stock.items():
-        m = aggregate_kline(df, period="monthly")
-        if m is not None and not m.empty:
-            m = m.sort_values("date").reset_index(drop=True)
-            monthly[sym] = compute_indicators(m)
-    return monthly
+    return aggregate_period(stock, "monthly")
 
 
 def _load_valuation_window(
@@ -428,7 +402,7 @@ def _load_valuation_window(
         sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
         sampled = sampled.drop(columns=["_dt"])
         if _BUNDLE_FLOAT32:
-            sampled = _downcast(sampled, _VALUATION_FLOAT32_COLUMNS)
+            sampled = _downcast(sampled, _VAL_COLS)
         out[sym] = sampled.reset_index(drop=True)
     del df
     gc.collect()
@@ -470,7 +444,7 @@ def _load_valuation_window_batched(
             sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
             sampled = sampled.drop(columns=["_dt"])
             if _BUNDLE_FLOAT32:
-                sampled = _downcast(sampled, _VALUATION_FLOAT32_COLUMNS)
+                sampled = _downcast(sampled, _VAL_COLS)
             out[sym] = sampled.reset_index(drop=True)
         del dv
         gc.collect()

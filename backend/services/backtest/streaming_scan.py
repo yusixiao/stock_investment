@@ -108,23 +108,12 @@ def streaming_scan_hits(
 
 
 def _resident_dividends(symbols):
-    from services.backtest.data_cache import _load_dividend
+    from services.backtest.data_assembly import load_dividends
 
-    return _load_dividend("A", symbols)
+    return load_dividends("A", symbols)
 
 
 def _resident_financial(symbols, kind: str):
-    from services.backtest.data_cache import (
-        _load_balance,
-        _load_cashflow,
-        _load_financial,
-        _load_income,
-    )
+    from services.backtest.data_assembly import load_periodic_report
 
-    fn = {
-        "financial": _load_financial,
-        "balance": _load_balance,
-        "cashflow": _load_cashflow,
-        "income": _load_income,
-    }[kind]
-    return fn("A", symbols)
+    return load_periodic_report("A", symbols, kind)

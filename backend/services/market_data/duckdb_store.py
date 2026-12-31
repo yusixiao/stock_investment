@@ -720,8 +720,11 @@ class DuckDBStore:
         df = bundle.stock_data[symbol]
         if df.empty:
             return None
-        # 只保留 7 列,丢弃 bundle 预算的指标列
+        # 只保留 7 列,丢弃 bundle 预算的指标列;缺列(如测试用最小 bundle)
+        # 回落 SQL 路径,不在此处拼凑
         cols = ["date", "open", "high", "low", "close", "volume", "amount"]
+        if not all(c in df.columns for c in cols):
+            return None
         out = df[cols].copy()
         if start:
             out = out[out["date"] >= start]

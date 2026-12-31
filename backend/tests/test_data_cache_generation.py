@@ -1,9 +1,20 @@
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from services.backtest import data_cache
 from services.backtest.data_cache import MarketBundle
+
+
+@pytest.fixture(autouse=True)
+def _clean_bundle_cache():
+    """全局 _cache 是模块级单例;组合跑时前序测试可能留 bundle,先清空。"""
+    from services.backtest import data_cache
+
+    data_cache._cache.clear()
+    yield
+    data_cache._cache.clear()
 
 
 def test_old_loader_cannot_overwrite_new_generation():

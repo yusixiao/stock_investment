@@ -37,16 +37,17 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_MARKETS = ("A", "HK", "US")
 
-# ---------- 低内存部署开关(2026-12-28)----------
-# 2C/4G 小机器部署:裁剪 bundle 常驻内存。三个旋钮(均可独立关):
-# - DSA_BUNDLE_START_DATE="2016-01-01"  裁掉此日期前的日线/周线/月线/估值
-#   (weekly/monthly 由裁剪后的 daily 重新聚合,指标窗口随数据起点自然预热)
-# - DSA_BUNDLE_FLOAT32=1               OHLCV/估值数值列 float64→float32(内存减半)
-# - DSA_BUNDLE_SKIP_HKUS=1             不预载 HK/US bundle(仅按需,监控用不到时省 2-3G)
-# 未设置时行为与旧版完全一致(全历史 + float64),不影响本地/大内存环境。
-BUNDLE_START_DATE = os.getenv("DSA_BUNDLE_START_DATE") or None
-BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
-BUNDLE_SKIP_HKUS = os.getenv("DSA_BUNDLE_SKIP_HKUS", "0") == "1"
+# 部署开关的单一解析点在 DataAssembly(data_assembly.py);这里 re-export
+# 旧名字以维持兼容(不新增消费方)。
+from services.backtest import data_assembly as DataAssembly  # noqa: E402
+from services.backtest.data_assembly import (  # noqa: E402,F401
+    BUNDLE_FLOAT32,
+    BUNDLE_SKIP_HKUS,
+    BUNDLE_START_DATE,
+    FLOAT32_COLUMNS as _FLOAT32_COLUMNS,
+    VALUATION_FLOAT32_COLUMNS as _VALUATION_FLOAT32_COLUMNS,
+    downcast_float_columns as _downcast_float_columns,
+)
 
 # 周线引擎模式(feat/weekly-engine):bundle 底座 = 物化周线
 # (data/market/{market}/weekly/),stock_data 即周线,引擎时间轴为周五序列。
@@ -54,19 +55,8 @@ from config import BUNDLE_GRANULARITY as _BUNDLE_GRANULARITY  # noqa: E402
 
 WEEKLY_MODE = _BUNDLE_GRANULARITY == "weekly"
 
-# 分批加载批大小(仅 DSA_BUNDLE_START_DATE 启用时走分批路径)
+# 分批加载批大小(委托 DataAssembly)
 _BULK_BATCH_SIZE = 500
-
-_FLOAT32_COLUMNS = ("open", "high", "low", "close", "volume", "amount")
-_VALUATION_FLOAT32_COLUMNS = ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM")
-
-
-def _downcast_float_columns(df: pd.DataFrame, columns) -> pd.DataFrame:
-    """把指定 float64 列原地降为 float32,不存在的列跳过。"""
-    for c in columns:
-        if c in df.columns and str(df[c].dtype) == "float64":
-            df[c] = df[c].astype("float32")
-    return df
 
 
 def _trim_bundle_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -239,173 +229,64 @@ def _load_stock_data_full(market: str) -> dict[str, pd.DataFrame]:
 
 
 def _load_valuation(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
-    """估值序列(English schema:date / peTTM / pbMRQ / psTTM / pcfNcfTTM)。"""
-    try:
-        out = get_store().query_valuation_bulk(market, symbols, start=BUNDLE_START_DATE)
-        logger.info(
-            "_load_valuation: market=%s in=%d out=%d", market, len(symbols), len(out)
-        )
-        return out
-    except Exception as e:
-        logger.exception("_load_valuation failed: %s", e)
-        return {}
+    """估值序列(日级全量,分批 fetch —— ADR-0003 内存纪律)。
 
-
-def _load_valuation_weekly_batched(
-    market: str, symbols: list[str], stock_data: dict[str, pd.DataFrame]
-) -> dict[str, pd.DataFrame]:
-    """周线模式估值:分批读日级 → 逐批 as-of 采样到周五 → fp32 → 释放。
-
-    与 K 线分批同理:一次性物化日级全量估值(~0.9G)在 2.5G 容器 limit
-    下触发 cgroup OOM(2026-12-29 远端部署实测);分批后峰值 = 单批
-    (~0.08G)+ 已存采样(~0.2G)。
-    """
-    out: dict[str, pd.DataFrame] = {}
+    周线模式的 as-of 采样委托 DataAssembly.sample_valuation_asof
+    (在 _load_market_blocking 的 WEEKLY_MODE 分支)。"""
     store = get_store()
-    for i in range(0, len(symbols), _BULK_BATCH_SIZE):
-        batch = symbols[i : i + _BULK_BATCH_SIZE]
-        try:
-            daily_val = store.query_valuation_bulk(
-                market, batch, start=BUNDLE_START_DATE
-            )
-        except Exception as e:  # noqa: BLE001 — 单批失败不拖垮全量
-            logger.exception("valuation batch failed (offset=%d): %s", i, e)
-            continue
-        out.update(_sample_valuation_weekly(daily_val, stock_data))
-        del daily_val
-        gc.collect()
-    logger.info("_load_valuation_weekly_batched: %d symbols", len(out))
-    return out
-
-
-def _sample_valuation_weekly(
-    valuation: dict[str, pd.DataFrame], stock_data: dict[str, pd.DataFrame]
-) -> dict[str, pd.DataFrame]:
-    """周线模式估值降采样:按每只股的周线日期(as-of 向后回退)采样日级估值。
-
-    周五收盘 screen 查估值必须命中;月度调仓日不在周五序列(engine 时间轴
-    只有周五),screen 实际发生在月初第一个周五,as-of 回退语义一致。
-    输出行数 ≈ 日级 1/5,fp32 后 ~0.2G(原 0.9G)。
-    """
     out: dict[str, pd.DataFrame] = {}
-    for sym, w_df in stock_data.items():
-        v = valuation.get(sym)
-        if v is None or v.empty:
-            continue
-        # merge_asof 的 on 列不支持 object 字符串,转 datetime 合并后转回 str
-        dates = pd.DataFrame({"_dt": pd.to_datetime(w_df["date"])})
-        vv = v.copy()
-        vv["_dt"] = pd.to_datetime(vv["date"])
-        sampled = pd.merge_asof(
-            dates.sort_values("_dt"),
-            vv.sort_values("_dt"),
-            on="_dt",
-            direction="backward",
-        )
-        sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
-        sampled = sampled.drop(columns=["_dt"])
-        if BUNDLE_FLOAT32:
-            sampled = _downcast_float_columns(sampled, _VALUATION_FLOAT32_COLUMNS)
-        out[sym] = sampled.reset_index(drop=True)
-    logger.info("_sample_valuation_weekly: %d symbols", len(out))
+    batches: list = []
+    if symbols is None:
+        universe = store.query(
+            f"SELECT DISTINCT _symbol FROM v_{market.lower()}_daily ORDER BY _symbol"
+        )["_symbol"].tolist()
+        batches = [universe[i:i+_BULK_BATCH_SIZE] for i in range(0, len(universe), _BULK_BATCH_SIZE)]
+    else:
+        batches = [symbols]
+    for batch in batches:
+        try:
+            out.update(store.query_valuation_bulk(market, batch, start=BUNDLE_START_DATE))
+        except Exception as e:
+            logger.exception("valuation batch failed: %s", e)
+        gc.collect()
+    logger.info("_load_valuation: market=%s out=%d", market, len(out))
     return out
 
+
+# ---- 财务/分红 loader:公开正门(DataAssembly 委托),下划线名保留兼容 ----
+# 泄漏消费方(streaming_run/streaming_scan/lynch 脚本/测试)应迁移到
+# DataAssembly.* ;这里保留薄委托直到迁移完成。
 
 def _load_dividend(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
-    """分红事件(English schema:date / cash_dividend / stocks_ps / record_date / pay_date)。"""
-    try:
-        out = get_store().query_dividend_bulk(market, symbols)
-        logger.info(
-            "_load_dividend: market=%s in=%d out=%d", market, len(symbols), len(out)
-        )
-        return out
-    except Exception as e:
-        logger.exception("_load_dividend failed: %s", e)
-        return {}
+    return DataAssembly.load_dividends(market, symbols)
 
 
 def _load_financial(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
-    """财务指标 — 走业务视图 v_{market}_periodic_report 的 indicator 列子集
-    (REPORT_DATE / ROEJQ / EPSJB / BPS / 三市场共有 + A 独有 NULL 占位)。
-    Phase 2(2026-05-28):从 raw view 切到业务视图,HK/US schema 自动统一。
-    轻量模式(不建财务大视图)时改走逐文件 pandas 读路径。
-    """
-    try:
-        out = get_store().query_periodic_report_bulk(
-            market, symbols, fin_type="indicator"
-        )
-        logger.info(
-            "_load_financial: market=%s in=%d out=%d", market, len(symbols), len(out)
-        )
-        return out
-    except Exception as e:
-        logger.exception("_load_financial failed: %s", e)
-        return {}
+    return DataAssembly.load_periodic_report(market, symbols, "financial")
 
 
 def _load_balance(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
-    """资产负债表 — 走业务视图 balance 列子集(MONETARYFUNDS 已从 HK/US 的
-    CASH_EQUIVALENTS 同义统一,GOODWILL/INDUSTRY_NAME 在 HK NULL fill)。
-    Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
-    """
-    try:
-        out = get_store().query_periodic_report_bulk(
-            market, symbols, fin_type="balance"
-        )
-        logger.info(
-            "_load_balance: market=%s in=%d out=%d", market, len(symbols), len(out)
-        )
-        return out
-    except Exception as e:
-        logger.exception("_load_balance failed: %s", e)
-        return {}
+    return DataAssembly.load_periodic_report(market, symbols, "balance")
 
 
 def _load_cashflow(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
-    """现金流量表 — 走业务视图 cashflow 列子集(CAPEX / CONSTRUCT_LONG_ASSET
-    互为别名,HK/US 物理 CAPEX 自动暴露到 CONSTRUCT_LONG_ASSET 兼容旧引用)。
-    Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
-    """
-    try:
-        out = get_store().query_periodic_report_bulk(
-            market, symbols, fin_type="cashflow"
-        )
-        logger.info(
-            "_load_cashflow: market=%s in=%d out=%d", market, len(symbols), len(out)
-        )
-        return out
-    except Exception as e:
-        logger.exception("_load_cashflow failed: %s", e)
-        return {}
+    return DataAssembly.load_periodic_report(market, symbols, "cashflow")
 
 
 def _load_income(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
-    """利润表 — 走业务视图 income 列子集(PARENT_NETPROFIT 三市场共有,
-    TOTAL_OPERATE_INCOME 仅 A 股,HK/US NULL fill)。L1.3 信誉评级用。
-    Phase 2(2026-05-28)切业务视图;轻量模式走逐文件读。
-    """
-    try:
-        out = get_store().query_periodic_report_bulk(market, symbols, fin_type="income")
-        logger.info(
-            "_load_income: market=%s in=%d out=%d", market, len(symbols), len(out)
-        )
-        return out
-    except Exception as e:
-        logger.exception("_load_income failed: %s", e)
-        return {}
+    return DataAssembly.load_periodic_report(market, symbols, "income")
 
 
 def _aggregate_and_compute(
     daily: dict[str, pd.DataFrame], progress: LoadProgress
 ) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
-    """对每只股票预聚合 weekly/monthly 并预算指标。
+    """对每只股票预聚合 weekly/monthly 并预算指标(委托 DataAssembly)。
 
     daily 入参按股票逐项转换为带指标的日线;weekly/monthly 由同一项 daily
-    经 ``aggregate_kline`` 聚合后再调一次 compute_indicators。
+    经 aggregate_kline 聚合后再调一次 compute_indicators。
 
     周线模式(WEEKLY_MODE):daily 入参实际是物化周线(已带/将补指标);
-    weekly_data 与 stock_data 是同一 dict(引用复用,零复制),monthly 由
-    周线二次聚合(周 date=周最后交易日,按自然月 groupby 语义一致)。
+    weekly_data 与 stock_data 引用复用,monthly 由周线二次聚合。
     """
     weekly: dict[str, pd.DataFrame] = {}
     monthly: dict[str, pd.DataFrame] = {}
@@ -419,15 +300,10 @@ def _aggregate_and_compute(
     progress.phase = "预算指标(daily/weekly/monthly)..."
 
     for sym, df in list(daily.items()):
-        # daily:升序后追加指标列
         d = df.sort_values("date").reset_index(drop=True)
         daily_with_indicators[sym] = compute_indicators(d)
 
-        # weekly/monthly:从原始 daily(无指标列)聚合,再追加指标列。
-        # aggregate_kline 用 OHLCV 聚合,指标列对其无意义,所以用未加指标的 d。
         if WEEKLY_MODE:
-            # 周线模式:weekly 与 stock_data 同一内容(引用即可);
-            # monthly 由周线聚合(周 OHLCV 求和/极值,与日线聚合口径一致)。
             weekly[sym] = daily_with_indicators[sym]
             m = aggregate_kline(d, period="monthly")
             if m is not None and not m.empty:
@@ -525,8 +401,10 @@ def _load_market_blocking(
         # DuckDB 单连接不支持并发查询(会触发 "result closed"),串行执行。
         t2 = time.time()
         if WEEKLY_MODE:
-            # 周线模式:分批读日级 → 逐批采样到周五(全量物化会 OOM,见函数 doc)
-            valuation_data = _load_valuation_weekly_batched(market, symbols, stock_data)
+            # 周线模式:分批读日级 → 逐批采样到周五(ADR-0003;DataAssembly 实现)
+            valuation_data = DataAssembly.load_valuation_sampled(
+                market, symbols, anchor_stock_data=stock_data, start=BUNDLE_START_DATE
+            )
         else:
             valuation_data = _load_valuation(market, symbols)
         if (BUNDLE_START_DATE or BUNDLE_FLOAT32) and not WEEKLY_MODE and valuation_data:
@@ -737,6 +615,14 @@ def get_status_all() -> dict:
 
 def get_status(market: str) -> dict:
     return _status_dict(market.upper())
+
+
+def _test_put_bundle(market: str, bundle: "MarketBundle") -> None:
+    """测试正门:向缓存放置 Bundle(monkeypatch.setitem(_cache) 的替代)。
+
+    仅测试使用;生产代码禁止调用。"""
+    with _lock:
+        _cache[market.upper()] = bundle
 
 
 def slice_bundle(

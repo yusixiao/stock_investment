@@ -174,7 +174,7 @@ def _wait_for_data(market: str, timeout: float = 600.0) -> None:
         bundle = data_cache.get_market(market)
         if bundle is not None:
             return
-        status = data_cache._status_dict(market)  # noqa: SLF001 - 内部状态查询
+        status = data_cache.get_status(market)
         if status.get("error"):
             raise RuntimeError(f"数据加载失败: {status['error']}")
         time.sleep(0.5)

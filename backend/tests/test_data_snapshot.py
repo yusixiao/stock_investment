@@ -102,12 +102,12 @@ def test_snapshot_remains_bound_to_old_bundle_after_cache_invalidation(
         market="A",
         stock_data={"000001.SZ": bundle.stock_data["000001.SZ"].copy()},
     )
-    monkeypatch.setitem(data_cache._cache, "A", bundle)
+    data_cache._test_put_bundle("A", bundle)
     old_snapshot = create_snapshot(bundle, "A", None, None, None)
     old_generation = old_snapshot.generation
 
     data_cache.invalidate("A")
-    monkeypatch.setitem(data_cache._cache, "A", replacement)
+    data_cache._test_put_bundle("A", replacement)
     new_snapshot = create_snapshot(replacement, "A", None, None, None)
 
     assert new_snapshot.generation == old_generation + 1
