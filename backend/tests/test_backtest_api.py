@@ -318,11 +318,14 @@ class TestBacktestRun:
         from services.backtest.task_manager import task_manager
 
         result = None
+        last_status = None
         for _ in range(40):
+            last_status = task_manager.get_status(task_id)
             result = task_manager.get_result(task_id)
             if result is not None:
                 break
             time.sleep(0.05)
+        assert result is not None, f"task hang: status={last_status}"
         payload = result["result"]
         assert payload["hits"] == []
         assert payload["date_range"] == {

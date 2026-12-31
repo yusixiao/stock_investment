@@ -31,8 +31,6 @@ logger = logging.getLogger(__name__)
 
 BUNDLE_START_DATE = os.getenv("DSA_BUNDLE_START_DATE") or None
 BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
-BUNDLE_SKIP_HKUS = os.getenv("DSA_BUNDLE_SKIP_HKUS", "0") == "1"
-
 BULK_BATCH_SIZE = 500
 
 FLOAT32_COLUMNS = ("open", "high", "low", "close", "volume", "amount")
@@ -66,18 +64,33 @@ def downcast_all_float(df: pd.DataFrame, *, keep_date: bool = True) -> pd.DataFr
 
 # ---------- qfq K 线(分批) ----------
 
+def list_symbols(market: str, store=None) -> list[str]:
+    """全市场 symbol 清单(从 v_{market}_daily 取,升序)。
+
+    store 可注入(测试/嵌入式调用方传自己的 DuckDBStore 实例);
+    缺省走全局单例。"""
+    store = store or get_store()
+    return store.query(
+        f"SELECT DISTINCT _symbol FROM v_{market.lower()}_daily ORDER BY _symbol"
+    )["_symbol"].tolist()
+
+
 def load_qfq_klines(
     market: str,
-    symbols: list[str],
+    symbols: list[str] | None,
     start: str | None,
     end: str | None = None,
     batch_size: int = BULK_BATCH_SIZE,
+    store=None,
 ) -> dict[str, pd.DataFrame]:
     """分批 qfq K 线查询。raw parquet 未复权,所有 K 线读取必须经此
     (DuckDB ASOF JOIN adjust_factor,ADR-0002)。
 
+    symbols=None 时自动取全市场清单;store 可注入(缺省全局单例)。
     fp32 开启时逐批降精度,让中间结果尽早变小。"""
-    store = get_store()
+    store = store or get_store()
+    if symbols is None:
+        symbols = list_symbols(market, store=store)
     out: dict[str, pd.DataFrame] = {}
     for i in range(0, len(symbols), batch_size):
         batch = symbols[i : i + batch_size]
@@ -91,6 +104,30 @@ def load_qfq_klines(
         del part
         gc.collect()
     logger.info("DataAssembly.load_qfq_klines: %d symbols", len(out))
+    return out
+
+
+def load_valuation(
+    market: str,
+    symbols: list[str] | None,
+    start: str | None,
+    batch_size: int = BULK_BATCH_SIZE,
+    store=None,
+) -> dict[str, pd.DataFrame]:
+    """日级估值全量(分批 fetch,ADR-0003)。周线模式的 as-of 采样由
+    sample_valuation_asof 完成(锚定周线日期)。store 可注入。"""
+    store = store or get_store()
+    if symbols is None:
+        symbols = list_symbols(market)
+    out: dict[str, pd.DataFrame] = {}
+    for i in range(0, len(symbols), batch_size):
+        batch = symbols[i : i + batch_size]
+        try:
+            out.update(store.query_valuation_bulk(market, batch, start=start))
+        except Exception as e:  # noqa: BLE001 — 单批失败不拖垮全量
+            logger.exception("valuation batch failed (offset=%d): %s", i, e)
+        gc.collect()
+    logger.info("DataAssembly.load_valuation: %d symbols", len(out))
     return out
 
 
@@ -221,6 +258,4 @@ def load_periodic_report(
         return {}
 
 
-def kind_of(fin_type: str) -> str:
-    """别名归一:financial → indicator(历史调用方语义)。"""
-    return "indicator" if fin_type == "financial" else fin_type
+

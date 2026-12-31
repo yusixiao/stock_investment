@@ -42,7 +42,6 @@ SUPPORTED_MARKETS = ("A", "HK", "US")
 from services.backtest import data_assembly as DataAssembly  # noqa: E402
 from services.backtest.data_assembly import (  # noqa: E402,F401
     BUNDLE_FLOAT32,
-    BUNDLE_SKIP_HKUS,
     BUNDLE_START_DATE,
     FLOAT32_COLUMNS as _FLOAT32_COLUMNS,
     VALUATION_FLOAT32_COLUMNS as _VALUATION_FLOAT32_COLUMNS,
@@ -193,64 +192,24 @@ def _load_stock_data_weekly() -> dict[str, pd.DataFrame]:
 
 
 def _load_stock_data_full(market: str) -> dict[str, pd.DataFrame]:
-    """全市场拉取前复权 K 线。低内存部署(DSA_BUNDLE_START_DATE)时:
-    - SQL 层裁历史(避免全量读入再裁的 2× 峰值)
-    - 按 symbol 分批查询(每批 BULK_BATCH_SIZE 只),ASOF JOIN 的中间物化
-      随批释放,峰值从 ~8-13G 降到 ~1-2G,这是小内存机器能跑的关键。
-    未设置开关时保持单次全量 bulk(最快路径,与旧版一致)。"""
-    store = get_store()
-    start = BUNDLE_START_DATE
-    if not start:
-        return store.query_qfq_kline_bulk(market=market, symbols=None, start=None, end=None)
+    """全市场拉取前复权 K 线(委托 DataAssembly.load_qfq_klines,ADR-0003)。
 
-    # 分批:先拿 symbol 清单(不物化 K 线),再逐批 ASOF 查询
-    all_syms = store.query(
-        f"SELECT DISTINCT _symbol FROM v_{market.lower()}_daily "
-        + ("WHERE date >= ?" if start else "")
-        + " ORDER BY _symbol",
-        [start] if start else [],
-    )["_symbol"].tolist()
-    logger.info(
-        "data_cache: batched bulk load market=%s start=%s total_symbols=%d batch=%d",
-        market, start, len(all_syms), _BULK_BATCH_SIZE,
+    DSA_BUNDLE_START_DATE 时 SQL 层裁历史 + 分批,尖峰 ~8-13G → 1-2G。
+    store 经本模块 get_store()(测试可 patch data_cache.get_store 注入)。"""
+    return DataAssembly.load_qfq_klines(
+        market, symbols=None, start=BUNDLE_START_DATE, end=None,
+        store=get_store(),
     )
-    out: dict[str, pd.DataFrame] = {}
-    for i in range(0, len(all_syms), _BULK_BATCH_SIZE):
-        batch = all_syms[i : i + _BULK_BATCH_SIZE]
-        part = store.query_qfq_kline_bulk(market=market, symbols=batch, start=start, end=None)
-        # 立即降精度:OHLCV fp32(指标列在 _aggregate_and_compute 里降),
-        # 让批量中间结果尽早变小
-        if BUNDLE_FLOAT32:
-            for df in part.values():
-                _downcast_float_columns(df, _FLOAT32_COLUMNS)
-        out.update(part)
-        gc.collect()
-    return out
 
 
 def _load_valuation(market: str, symbols: list[str]) -> dict[str, pd.DataFrame]:
-    """估值序列(日级全量,分批 fetch —— ADR-0003 内存纪律)。
+    """估值序列(日级全量,委托 DataAssembly.load_valuation,ADR-0003)。
 
-    周线模式的 as-of 采样委托 DataAssembly.sample_valuation_asof
-    (在 _load_market_blocking 的 WEEKLY_MODE 分支)。"""
-    store = get_store()
-    out: dict[str, pd.DataFrame] = {}
-    batches: list = []
-    if symbols is None:
-        universe = store.query(
-            f"SELECT DISTINCT _symbol FROM v_{market.lower()}_daily ORDER BY _symbol"
-        )["_symbol"].tolist()
-        batches = [universe[i:i+_BULK_BATCH_SIZE] for i in range(0, len(universe), _BULK_BATCH_SIZE)]
-    else:
-        batches = [symbols]
-    for batch in batches:
-        try:
-            out.update(store.query_valuation_bulk(market, batch, start=BUNDLE_START_DATE))
-        except Exception as e:
-            logger.exception("valuation batch failed: %s", e)
-        gc.collect()
-    logger.info("_load_valuation: market=%s out=%d", market, len(out))
-    return out
+    周线模式的 as-of 采样由 DataAssembly.sample_valuation_asof 完成
+    (在 _load_market_blocking 的 WEEKLY_MODE 分支)。store 注入同上。"""
+    return DataAssembly.load_valuation(
+        market, symbols, start=BUNDLE_START_DATE, store=get_store()
+    )
 
 
 # ---- 财务/分红 loader:公开正门(DataAssembly 委托),下划线名保留兼容 ----

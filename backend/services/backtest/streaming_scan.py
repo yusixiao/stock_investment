@@ -1,7 +1,10 @@
 """流式 scan 驱动器 — 策略雷达/监控在 stream 模式下的分窗扫描。
 
-与 streaming_run 同框架:窗内 run_scan 累加 events(无 broker 状态),
-末窗保留 stock_data 供 aggregate_scan_hits 取最新价。
+与 streaming_run 同框架(窗循环骨架已收拢到
+streaming_driver.StreamingDriver,R2 评审候选 3):窗内 run_scan 累加
+events(无 broker 状态),末窗保留 stock_data 供 aggregate_scan_hits
+取最新价。此前 scan 每窗重拉常驻层(财务/分红 5×40s 级浪费)的结构性
+漂移由骨架根除:常驻层只在窗循环前装配一次。
 """
 
 from __future__ import annotations
@@ -10,6 +13,7 @@ import logging
 
 from services.backtest.execution import aggregate_scan_hits
 from services.backtest.streaming import StreamingWindowProvider
+from services.backtest.streaming_driver import StreamingDriver
 
 logger = logging.getLogger(__name__)
 
@@ -36,53 +40,27 @@ def streaming_scan(
     events: dict[str, list[tuple[str, dict]]] = {}
     all_dates: list[str] = []
     all_symbols_count = 0
-    last_parts: dict | None = None
-    for i, w in enumerate(windows, 1):
-        parts = provider.load_window(w, valuation=not last_parts)
-        md_kwargs = dict(
-            stock_data=parts["stock_data"],
-            weekly_data=parts["weekly_data"],
-            monthly_data=parts["monthly_data"],
-            dividend=_resident_dividends(provider.symbols),
-            financial=_resident_financial(provider.symbols, "financial"),
-            balance=_resident_financial(provider.symbols, "balance"),
-            cashflow=_resident_financial(provider.symbols, "cashflow"),
-            income=_resident_financial(provider.symbols, "income"),
-            frequency=strategy.frequency,
-            dates_override=provider.dates,
-        )
-        if last_parts is None:
-            md_kwargs["valuation"] = parts["valuation_data"]
-        from services.backtest.market_data import MarketData
-        from services.backtest.engine import BacktestEngine
 
-        eng = BacktestEngine(
-            strategy=strategy,
-            stock_data=parts["stock_data"],
-            valuation_data=parts["valuation_data"],
-            dividend_data=md_kwargs["dividend"],
-            financial_data=md_kwargs["financial"],
-            balance_data=md_kwargs["balance"],
-            cashflow_data=md_kwargs["cashflow"],
-            income_data=md_kwargs["income"],
-            weekly_data=parts["weekly_data"],
-            monthly_data=parts["monthly_data"],
-            iter_start=w.iter_start_idx,
-            iter_end=w.iter_end_idx,
-            enable_decision_log=False,
-            dates_override=provider.dates,
-        )
+    def _exec_window(i, w, eng, parts, carry):
+        nonlocal all_symbols_count
         scan = eng.run_scan()
         for sym, evs in scan["events"].items():
             events.setdefault(sym, []).extend(evs)
         all_dates.extend(scan["dates"])
         all_symbols_count = max(all_symbols_count, scan["all_symbols_count"])
-        last_parts = parts
         logger.info(
             "streaming scan window %d/%d done: %s..%s events=%d",
             i, len(windows), w.period_start_date, w.period_end_date,
             sum(len(v) for v in scan["events"].values()),
         )
+        return scan, None
+
+    driver = StreamingDriver(provider, strategy)
+    # valuation_first_only = scan 现行为(仅首窗装载估值);已知与 resident
+    # 的每窗估值漂移,待 run_scan 估值语义统一后改 False。
+    _last_scan, last_parts, _carry = driver.drive(
+        windows, _exec_window, valuation_first_only=True
+    )
 
     assert last_parts is not None
     return {
@@ -105,15 +83,3 @@ def streaming_scan_hits(
     return aggregate_scan_hits(
         result["events"], result["_last_stock_data"], market
     )
-
-
-def _resident_dividends(symbols):
-    from services.backtest.data_assembly import load_dividends
-
-    return load_dividends("A", symbols)
-
-
-def _resident_financial(symbols, kind: str):
-    from services.backtest.data_assembly import load_periodic_report
-
-    return load_periodic_report("A", symbols, kind)

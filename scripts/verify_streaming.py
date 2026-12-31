@@ -1,14 +1,36 @@
-"""逐字节一致性验证:resident vs streaming,同策略同窗口。"""
+"""逐字节一致性验证:resident vs streaming,同策略同窗口(ADR-0001 门槛)。
+
+用法(项目根目录):
+    python scripts/verify_streaming.py resident | stream
+
+env 覆盖:VERIFY_START / VERIFY_END(窗口)、VERIFY_STRATEGY(类名路径)。
+输出:单行 JSON(equity_curve/raw_trades/metrics),两份 diff 即一致。
+
+任何 DataAssembly 改动必须跑本脚本复验后才可合入。
+"""
 import sys, os, time, json
-MODE = sys.argv[1]  # resident | stream
-os.environ["DSA_BUNDLE_GRANULARITY"] = "weekly"
-os.environ["DSA_BUNDLE_START_DATE"] = "2016-01-01"
-os.environ["DSA_BUNDLE_FLOAT32"] = "1"
+
+MODE = sys.argv[1] if len(sys.argv) > 1 else "stream"
+if MODE not in ("resident", "stream"):
+    print(f"usage: verify_streaming.py resident|stream (got {MODE!r})")
+    sys.exit(2)
+
+os.environ.setdefault("DSA_BUNDLE_GRANULARITY", "weekly")
+os.environ.setdefault("DSA_BUNDLE_START_DATE", "2016-01-01")
+os.environ.setdefault("DSA_BUNDLE_FLOAT32", "1")
 if MODE == "stream":
-    os.environ["DSA_STREAM_WINDOW_WEEKS"] = "26"  # 切碎以测边界
-sys.path.insert(0, "/Users/11182300/PycharmProjects/stock_investment/backend")
-sys.path.insert(0, "/Users/11182300/PycharmProjects/stock_investment")
-os.chdir("/Users/11182300/PycharmProjects/stock_investment")
+    # 切碎窗口以考验边界(26 周,覆盖 ≥2 个切窗点)
+    os.environ["DSA_STREAM_WINDOW_WEEKS"] = os.getenv(
+        "VERIFY_STREAM_WINDOW_WEEKS", "26"
+    )
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "backend"))
+sys.path.insert(0, _ROOT)
+os.chdir(_ROOT)
+
+START = os.getenv("VERIFY_START", "2022-06-01")
+END = os.getenv("VERIFY_END", "2023-06-30")
 
 b = None
 if MODE == "resident":

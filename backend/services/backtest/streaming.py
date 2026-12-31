@@ -27,6 +27,7 @@ from pathlib import Path
 import pandas as pd
 
 from config import MARKET_DIR
+import services.backtest.data_assembly as DataAssembly
 from services.market_data.updaters.weekly_builder import (
     load_dates_index,
     weekly_dir,
@@ -246,26 +247,13 @@ class StreamingWindowProvider:
 
         stock: dict[str, pd.DataFrame] = {}
         if self.granularity == "daily":
-            # daily 原始 parquet 未复权 → 必须经 DuckDB qfq 分批查询
-            # (与 resident data_cache 的 query_qfq_kline_bulk 同源,
-            #  2026-12-30 一致性验证:raw 直读成交价差 2 倍)
-            from services.market_data.duckdb_store import get_store
-
-            store = get_store()
-            syms = self.symbols
-            for i in range(0, len(syms), STREAM_BATCH_SIZE):
-                batch = syms[i : i + STREAM_BATCH_SIZE]
-                part = store.query_qfq_kline_bulk(
-                    market=self.market, symbols=batch,
-                    start=buf_start_date, end=iter_end_date,
-                )
-                if _BUNDLE_FLOAT32:
-                    for df_q in part.values():
-                        _downcast(df_q, _FLOAT32_COLS)
-                stock.update(part)
-                import gc as _gc
-
-                _gc.collect()
+            # daily 原始 parquet 未复权 → 委托 DataAssembly.load_qfq_klines
+            # (DuckDB qfq 分批;2026-12-30 一致性验证:raw 直读成交价差 2 倍)
+            stock = DataAssembly.load_qfq_klines(
+                self.market, self.symbols,
+                start=buf_start_date, end=iter_end_date,
+                batch_size=STREAM_BATCH_SIZE,
+            )
         else:
             d = self._root
             files = [(sym, d / f"{sym}.parquet") for sym in self.symbols]
@@ -326,7 +314,6 @@ from services.backtest.data_assembly import (  # noqa: E402
     FLOAT32_COLUMNS as _FLOAT32_COLS,
     VALUATION_FLOAT32_COLUMNS as _VAL_COLS,
     downcast_float_columns as _downcast,
-    downcast_all_float as _downcast_all,
 )
 
 _BUNDLE_FLOAT32 = os.getenv("DSA_BUNDLE_FLOAT32", "0") == "1"
@@ -387,23 +374,13 @@ def _load_valuation_window(
             ("date", "<=", end_date),
         ],
     )
-    for sym, g in df.groupby("_symbol", sort=False):
-        w_df = stock.get(sym)
-        if w_df is None or g.empty:
-            continue
-        # 物化文件已按周线日期对齐;窗段截取后与 stock 行对齐由 as-of 语义保证
-        dates = pd.DataFrame({"date": w_df["date"]})
-        vv = g[["date", "peTTM", "pbMRQ", "psTTM", "pcfNcfTTM"]].copy()
-        sampled = pd.merge_asof(
-            dates.assign(_dt=pd.to_datetime(dates["date"])).sort_values("_dt"),
-            vv.assign(_dt=pd.to_datetime(vv["date"])).sort_values("_dt"),
-            on="_dt", direction="backward",
-        )
-        sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
-        sampled = sampled.drop(columns=["_dt"])
-        if _BUNDLE_FLOAT32:
-            sampled = _downcast(sampled, _VAL_COLS)
-        out[sym] = sampled.reset_index(drop=True)
+    from services.backtest.data_assembly import sample_valuation_asof
+
+    out = sample_valuation_asof(
+        {sym: g[["date", "peTTM", "pbMRQ", "psTTM", "pcfNcfTTM"]].reset_index(drop=True)
+         for sym, g in df.groupby("_symbol", sort=False)},
+        stock,
+    )
     del df
     gc.collect()
     return out
@@ -430,22 +407,7 @@ def _load_valuation_window_batched(
         except Exception as e:  # noqa: BLE001
             logger.exception("stream valuation batch failed offset=%d: %s", i, e)
             continue
-        for sym, v in dv.items():
-            w_df = stock.get(sym)
-            if w_df is None or v is None or v.empty:
-                continue
-            dates = pd.DataFrame({"_dt": pd.to_datetime(w_df["date"])})
-            vv = v.copy()
-            vv["_dt"] = pd.to_datetime(vv["date"])
-            sampled = pd.merge_asof(
-                dates.sort_values("_dt"), vv.sort_values("_dt"),
-                on="_dt", direction="backward",
-            )
-            sampled["date"] = sampled["_dt"].dt.strftime("%Y-%m-%d")
-            sampled = sampled.drop(columns=["_dt"])
-            if _BUNDLE_FLOAT32:
-                sampled = _downcast(sampled, _VAL_COLS)
-            out[sym] = sampled.reset_index(drop=True)
+        out.update(DataAssembly.sample_valuation_asof(dv, stock))
         del dv
         gc.collect()
     return out
