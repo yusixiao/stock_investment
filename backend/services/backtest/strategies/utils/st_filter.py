@@ -28,7 +28,7 @@ def _build_st_lookup() -> dict[str, set[str]]:
         FROM v_a_daily
         WHERE isST = '1'
     """
-    df = store._conn.execute(sql).fetchdf()
+    df = store.query_view(sql)
     df["date"] = df["date"].astype(str)
     out: dict[str, set[str]] = {}
     for code, sub in df.groupby("code"):

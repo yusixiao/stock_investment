@@ -53,7 +53,7 @@ def update_circulating_shares(on_phase: callable = None) -> dict:
     FROM ranked
     WHERE rn = 1
     """
-    df = store._conn.execute(sql).fetchdf()
+    df = store.query_view(sql)
     _phase(f"DuckDB 返回 {len(df)} 条记录...")
 
     if df.empty:

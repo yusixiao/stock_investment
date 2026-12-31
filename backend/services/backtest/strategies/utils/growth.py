@@ -58,7 +58,7 @@ def _build_growth_lookup(market: str = "A") -> dict[str, pd.DataFrame]:
         WHERE NOTICE_DATE IS NOT NULL
         ORDER BY code, NOTICE_DATE, REPORT_DATE
     """
-    df = store._conn.execute(sql).fetchdf()
+    df = store.query_view(sql)
     if df.empty:
         return {}
     df["NOTICE_DATE"] = df["NOTICE_DATE"].astype(str)

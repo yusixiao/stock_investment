@@ -89,7 +89,7 @@ def _load() -> None:
             WHERE i.REPORT_DATE IS NOT NULL
             ORDER BY code, REPORT_DATE
         """
-        df = store._conn.execute(sql).fetchdf()
+        df = store.query_view(sql)
         if df.empty:
             _LOADED = True
             return

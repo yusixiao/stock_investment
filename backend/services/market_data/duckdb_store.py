@@ -678,6 +678,23 @@ class DuckDBStore:
             "as_of_date": pd.Timestamp(latest).strftime("%Y-%m-%d"),
         }
 
+    def list_view_names(self) -> list[str]:
+        """当前连接注册的全部视图名(诊断用,走公共 seam 不暴露 _conn)。"""
+        return (
+            self.query("SELECT view_name FROM duckdb_views() ORDER BY view_name")[
+                "view_name"
+            ].tolist()
+        )
+
+    def query_view(self, sql: str, params: Optional[list] = None) -> pd.DataFrame:
+        """只读视图查询(策略因子工具/诊断等只读消费方的公共 seam)。
+
+        仅放行 SELECT(白名单校验,防止借公共方法执行写/DDL);
+        替代散落各处的 ``store._conn.execute(sql).fetchdf()`` 私有访问。"""
+        if not sql.lstrip().lower().startswith("select"):
+            raise ValueError("query_view 仅允许 SELECT(只读 seam)")
+        return self.query(sql, params)
+
     def query_hk_industry(self) -> pd.DataFrame:
         """港股行业映射全表(code/name/sector/industry,v_hk_industry 视图)。
 

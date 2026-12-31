@@ -14,8 +14,8 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_FILE = PROJECT_ROOT / "data" / "logs" / "migrate_kline.log"
-WATCHDOG_LOG = PROJECT_ROOT / "data" / "logs" / "watchdog_kline.log"
+LOG_FILE = PROJECT_ROOT / "logs" / "migrate_kline.log"
+WATCHDOG_LOG = PROJECT_ROOT / "logs" / "watchdog_kline.log"
 MIGRATE_SCRIPT = PROJECT_ROOT / "scripts" / "migrate_kline_batch.py"
 PYTHON = sys.executable
 

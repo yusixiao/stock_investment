@@ -53,11 +53,7 @@ def api_reload_duckdb_views():
     """运行期重新注册所有 DuckDB 视图(补落新数据后刷新,无需重启进程)。"""
     reload_views()
     store = get_store()
-    views = (
-        store._conn.execute("SELECT view_name FROM duckdb_views() ORDER BY view_name")
-        .fetchdf()["view_name"]
-        .tolist()
-    )
+    views = store.list_view_names()
     return {"status": "ok", "views": views}
 
 
@@ -67,9 +63,9 @@ def api_duckdb_diag():
     store = get_store()
     out = {"store_id": id(store)}
     try:
-        out["v_a_dividend_count"] = store._conn.execute(
-            "SELECT COUNT(*) FROM v_a_dividend"
-        ).fetchone()[0]
+        out["v_a_dividend_count"] = int(
+            store.query_view("SELECT COUNT(*) AS n FROM v_a_dividend").iloc[0]["n"]
+        )
     except Exception as e:
         out["v_a_dividend_count_error"] = str(e)
     try:

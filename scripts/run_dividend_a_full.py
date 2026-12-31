@@ -2,10 +2,10 @@
 
 用法:
     nohup python scripts/run_dividend_a_full.py \
-        > data/logs/dividend_a_full_$(date +%Y%m%d_%H%M%S).log 2>&1 &
+        > logs/dividend_a_full_$(date +%Y%m%d_%H%M%S).log 2>&1 &
 
 进度查看:
-    tail -f data/logs/dividend_a_full_*.log
+    tail -f logs/dividend_a_full_*.log
     ls data/market/A/dividend/ | wc -l   # 当前已落地股票数
 """
 

@@ -33,7 +33,8 @@ def _mock_duckdb_df():
 @patch("services.market_data.duckdb_store.get_store")
 def test_update_circulating_shares_from_duckdb(mock_get_store, clean_file):
     fake_store = MagicMock()
-    fake_store._conn.execute.return_value.fetchdf.return_value = _mock_duckdb_df()
+    # R3 收口后 circulating_shares 走 query_view 公共 seam(不再触 _conn)
+    fake_store.query_view.return_value = _mock_duckdb_df()
     mock_get_store.return_value = fake_store
 
     result = update_circulating_shares()
@@ -51,7 +52,7 @@ def test_update_circulating_shares_from_duckdb(mock_get_store, clean_file):
 @patch("services.market_data.duckdb_store.get_store")
 def test_update_raises_when_no_data(mock_get_store, clean_file):
     fake_store = MagicMock()
-    fake_store._conn.execute.return_value.fetchdf.return_value = pd.DataFrame(
+    fake_store.query_view.return_value = pd.DataFrame(
         columns=["SECURITY_CODE", "A_FREE_SHARE"]
     )
     mock_get_store.return_value = fake_store
@@ -62,7 +63,7 @@ def test_update_raises_when_no_data(mock_get_store, clean_file):
 @patch("services.market_data.duckdb_store.get_store")
 def test_get_circulating_shares(mock_get_store, clean_file):
     fake_store = MagicMock()
-    fake_store._conn.execute.return_value.fetchdf.return_value = _mock_duckdb_df()
+    fake_store.query_view.return_value = _mock_duckdb_df()
     mock_get_store.return_value = fake_store
     update_circulating_shares()
 

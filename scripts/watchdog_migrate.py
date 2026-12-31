@@ -15,7 +15,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PYTHON = sys.executable
-WATCHDOG_LOG = PROJECT_ROOT / "data" / "logs" / "watchdog_migrate.log"
+WATCHDOG_LOG = PROJECT_ROOT / "logs" / "watchdog_migrate.log"
 
 CHECK_INTERVAL = 60
 STALL_TIMEOUT = 300
@@ -37,21 +37,21 @@ TASKS = [
     {
         "name": "美股K线",
         "script": "scripts/migrate_kline_us.py",
-        "log": "data/logs/migrate_kline_us.log",
+        "log": "logs/migrate_kline_us.log",
         "pgrep_pattern": "migrate_kline_us.py",
         "offset_flag": "--offset",
     },
     {
         "name": "美股财务",
         "script": "scripts/migrate_financial_us.py",
-        "log": "data/logs/migrate_financial_us.log",
+        "log": "logs/migrate_financial_us.log",
         "pgrep_pattern": "migrate_financial_us.py",
         "offset_flag": "--offset",
     },
     {
         "name": "港股indicator",
         "script": "scripts/fix_hk_indicator.py",
-        "log": "data/logs/fix_hk_indicator.log",
+        "log": "logs/fix_hk_indicator.log",
         "pgrep_pattern": "fix_hk_indicator.py",
         "offset_flag": None,
     },

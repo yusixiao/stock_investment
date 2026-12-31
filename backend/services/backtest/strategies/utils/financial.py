@@ -131,7 +131,7 @@ def _build_roe_notice_lookup(
         WHERE {" AND ".join(where)}
         ORDER BY code, NOTICE_DATE
     """
-    df = store._conn.execute(sql).fetchdf()
+    df = store.query_view(sql)
     if df.empty:
         return {}
     df["NOTICE_DATE"] = df["NOTICE_DATE"].astype(str)

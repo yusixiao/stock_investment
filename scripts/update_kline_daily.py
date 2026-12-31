@@ -19,13 +19,13 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from backend.config import DATA_DIR
+from backend.config import DATA_DIR, LOG_DIR
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler(DATA_DIR / "logs" / "update_kline.log"),
+        logging.FileHandler(LOG_DIR / "update_kline.log"),
         logging.StreamHandler(),
     ],
 )
@@ -128,7 +128,7 @@ def fetch_adjust_factor(code: str) -> pd.DataFrame:
 
 
 def main(end_date: str = None):
-    (DATA_DIR / "logs").mkdir(parents=True, exist_ok=True)
+    (LOG_DIR).mkdir(parents=True, exist_ok=True)
 
     if end_date is None:
         end_date = datetime.now().strftime("%Y-%m-%d")
@@ -237,7 +237,7 @@ def main(end_date: str = None):
         logger.info(f"耗时: {elapsed:.1f}s")
 
         if failed_codes:
-            failed_file = DATA_DIR / "logs" / "update_kline_failed.txt"
+            failed_file = LOG_DIR / "update_kline_failed.txt"
             with open(failed_file, "w") as f:
                 f.write("\n".join(failed_codes))
             logger.info(f"失败列表: {failed_file} ({len(failed_codes)} 只)")
