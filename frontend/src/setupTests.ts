@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom';
 
 // jsdom 在本项目的 vitest 环境下未完整实现 Storage(localStorage.getItem 缺失),
-// 这里注入一个最小内存版 localStorage / sessionStorage,供 zustand store 初始化等使用。
+// 这里注入一个最小内存版 localStorage / sessionStorage,供测试环境使用。
 function createStorageMock(): Storage {
   let store: Record<string, string> = {};
   return {
