@@ -74,6 +74,9 @@ KLINE_FIELDS = (
     "adjustflag,turn,tradestatus,pctChg,peTTM,pbMRQ,psTTM,pcfNcfTTM,isST"
 )
 
+# 指数 k-data 支持的字段(比个股窄:无 adjustflag/turn/tradestatus/估值/isST)
+INDEX_KLINE_FIELDS = "date,code,open,high,low,close,preclose,volume,amount,pctChg"
+
 FLOAT_COLS = [
     "open",
     "high",
@@ -251,6 +254,63 @@ class BaoStockAdapter(MarketDataAdapter, BasicDataAdapter, EventDataAdapter):
                 data["amount"] = 0.0
             records.append(DailyKlineRecord(**data))
 
+        return records
+
+    def fetch_index_kline(
+        self,
+        bs_symbol: str,
+        start_date: str,
+        end_date: Optional[str] = None,
+        code: Optional[str] = None,
+    ) -> List[DailyKlineRecord]:
+        """指数日线(字段集比个股窄:无 turn/peTTM/isST 等)。
+
+        与 fetch_daily_kline 同走看门狗 + 会话管理 —— 指数全历史抓取
+        (2010 起)同样暴露于裸 recv 永久阻塞事故面,不得绕过。
+        ``code`` 为落库标识(CSI300 等),缺省用 bs_symbol。"""
+        auto_session = not self._logged_in
+        if auto_session:
+            self.login()
+        try:
+            df = self._query_with_watchdog(
+                lambda: bs.query_history_k_data_plus(
+                    bs_symbol,
+                    INDEX_KLINE_FIELDS,
+                    start_date=start_date,
+                    end_date=end_date,
+                    frequency="d",
+                ),
+                f"index kline {bs_symbol}",
+                auto_session,
+            )
+        finally:
+            if auto_session:
+                self.logout()
+
+        if df.empty:
+            return []
+
+        for col in ("open", "high", "low", "close", "preclose", "volume", "amount", "pctChg"):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+
+        records: List[DailyKlineRecord] = []
+        for _, row in df.iterrows():
+            data = {
+                "date": str(row["date"]),
+                "code": code or bs_symbol,
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]) if pd.notna(row.get("volume")) else 0.0,
+                "amount": float(row["amount"]) if pd.notna(row.get("amount")) else 0.0,
+            }
+            if pd.notna(row.get("preclose")):
+                data["preclose"] = float(row["preclose"])
+            if pd.notna(row.get("pctChg")):
+                data["pctChg"] = float(row["pctChg"])
+            records.append(DailyKlineRecord(**data))
         return records
 
     def fetch_adjust_factor(self, code: str) -> List[AdjustFactorRecord]:

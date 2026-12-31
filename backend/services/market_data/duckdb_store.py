@@ -678,6 +678,33 @@ class DuckDBStore:
             "as_of_date": pd.Timestamp(latest).strftime("%Y-%m-%d"),
         }
 
+    def query_hk_industry(self) -> pd.DataFrame:
+        """港股行业映射全表(code/name/sector/industry,v_hk_industry 视图)。
+
+        视图缺失(数据未采集)时返空表,消费方按降级语义处理。"""
+        try:
+            return self.query("SELECT code, name, sector, industry FROM v_hk_industry")
+        except Exception as e:  # noqa: BLE001 — 视图未建(缺数据)时降级
+            logger.warning("query_hk_industry: %s", e)
+            return pd.DataFrame(columns=["code", "name", "sector", "industry"])
+
+    def query_index_bars(self, market: str, symbol: str = "CSI300") -> pd.DataFrame:
+        """指数 K 线全历史(v_{market}_index 视图,date 升序、str 形态)。
+
+        视图缺失(数据未采集)时返空表。"""
+        market = self._validate_market(market)
+        try:
+            df = self.query(
+                f"SELECT * FROM v_{market.lower()}_index WHERE _symbol = ? ORDER BY date",
+                [symbol],
+            )
+        except Exception as e:  # noqa: BLE001 — 视图未建(缺数据)时降级
+            logger.warning("query_index_bars: %s", e)
+            return pd.DataFrame()
+        if not df.empty and "date" in df.columns:
+            df["date"] = df["date"].astype(str)
+        return df.drop(columns=["_symbol"], errors="ignore")
+
     def previous_trading_date(self, market: str, before_date: str) -> str | None:
         market = self._validate_market(market)
         frame = self.query(f"SELECT MAX(CAST(date AS DATE)) AS valuation_date FROM v_{market.lower()}_daily WHERE CAST(date AS DATE) < CAST(? AS DATE)", [before_date])

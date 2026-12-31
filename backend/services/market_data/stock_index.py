@@ -82,17 +82,16 @@ def _load_us_name_map() -> dict:
 
 
 def _load_hk_industry_map() -> dict:
-    """读 data/market/HK/membership/hk_industry.parquet → {code: {name, sector, industry}}。
+    """读港股行业映射(v_hk_industry 视图,ADR-0002)→ {code: {name, sector, industry}}。
 
-    parquet 不存在或读取失败 → 返回空 dict(降级,不阻塞索引构建)。
+    数据缺失或读取失败 → 返回空 dict(降级,不阻塞索引构建)。
     """
-    path = MARKET_DIR / "HK" / "membership" / "hk_industry.parquet"
-    if not path.exists():
-        return {}
     try:
-        df = pd.read_parquet(path)
+        from services.market_data.duckdb_store import get_store
+
+        df = get_store().query_hk_industry()
     except Exception as e:
-        logger.warning("读取 hk_industry.parquet 失败: %s", e)
+        logger.warning("读取港股行业映射失败: %s", e)
         return {}
     out: dict = {}
     for _, row in df.iterrows():

@@ -34,6 +34,18 @@ def _to_standard_code(yf_code: str) -> str:
 class YFinanceAdapter(MarketDataAdapter, EventDataAdapter):
     """yfinance 数据源适配器 — 港股/美股行情 + 每股分红事件。"""
 
+    def fetch_index_history(
+        self, yf_symbol: str, start_date: Optional[str] = None
+    ) -> pd.DataFrame:
+        """指数原始 history(auto_adjust=False;start_date=None → period='max')。
+
+        只负责拉取原始 bar(Open/High/Low/Close/Volume,索引=日期);
+        增量缓冲窗口与 preclose/pctChg 播种属落库编排,由调用方处理。"""
+        t = yf.Ticker(yf_symbol)
+        if start_date:
+            return t.history(start=start_date, auto_adjust=False)
+        return t.history(period="max", auto_adjust=False)
+
     def fetch_daily_kline(
         self, code: str, start_date: str, end_date: str
     ) -> List[DailyKlineRecord]:

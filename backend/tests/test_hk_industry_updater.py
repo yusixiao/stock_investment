@@ -220,6 +220,14 @@ def test_stock_index_loads_hk_industry(tmp_path, monkeypatch):
     monkeypatch.setattr(stock_index, "MARKET_DIR", market)
     # A 股 stock_list 不存在:fallback 路径会跳过 A,只看 HK
     monkeypatch.setattr(stock_index, "A_INDEX_DIR", data_root / "market" / "A")
+    # R4-S2:_load_hk_industry_map 经 DuckDBStore 读(ADR-0002)——
+    # patch duckdb MARKET_DIR + 重置单例,让视图在 tmp 数据上重建
+    # (消费方 _load_hk_industry_map 延迟 import services.* 路径,须
+    #  patch 同一模块对象)
+    import services.market_data.duckdb_store as _dsm
+
+    monkeypatch.setattr(_dsm, "MARKET_DIR", market)
+    monkeypatch.setattr(_dsm, "_store", None)
 
     stock_index.init_stock_index()
 

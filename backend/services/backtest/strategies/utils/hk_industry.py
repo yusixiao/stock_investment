@@ -15,20 +15,14 @@ DuckDB 视图 `v_hk_industry`),schema: code / name / sector / industry。
 
 from __future__ import annotations
 
-import os
-
 import pandas as pd
-
-from backend.config import MARKET_DIR
-
-_PARQUET = MARKET_DIR / "HK" / "membership" / "hk_industry.parquet"
 
 _SECTOR: dict[str, str] | None = None
 _INDUSTRY: dict[str, str] | None = None
 
 
 def _norm(symbol: str) -> str:
-    """归一化为 parquet code 键:去掉 .HK 后缀、转大写去空格。"""
+    """归一化为视图 code 键:去掉 .HK 后缀、转大写去空格。"""
     s = str(symbol).strip().upper()
     if s.endswith(".HK"):
         s = s[:-3]
@@ -41,10 +35,11 @@ def _load() -> None:
         return
     _SECTOR = {}
     _INDUSTRY = {}
-    if not os.path.exists(_PARQUET):
-        return
+    # 经 DuckDBStore 读(ADR-0002;v_hk_industry 视图缺数据时返空表降级)
     try:
-        df = pd.read_parquet(_PARQUET, columns=["code", "sector", "industry"])
+        from services.market_data.duckdb_store import get_store
+
+        df = get_store().query_hk_industry()
     except Exception:
         return
     for code, sector, industry in zip(df["code"], df["sector"], df["industry"]):

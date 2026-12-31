@@ -20,7 +20,7 @@ from typing import List, Optional
 
 import pandas as pd
 
-from backend.config import MARKET_DIR
+from config import MARKET_DIR
 from backend.models.market import DailyKlineRecord
 from backend.repositories.base import (
     IntegrityPolicy,
@@ -53,8 +53,7 @@ INDEX_CATALOG: List[dict] = [
     #    ETF 含分红噪声且仅 2020 起,需单独评估,暂不纳入纯指数清单。
 ]
 
-# baostock 指数 k-data 支持的字段(比个股窄:无 turn/peTTM/isST 等)
-_BS_INDEX_FIELDS = "date,code,open,high,low,close,preclose,volume,amount,pctChg"
+# baostock 指数字段集见 baostock_adapter.INDEX_KLINE_FIELDS(R4-S3 收拢)
 
 
 def _index_dir(market: str):
@@ -76,7 +75,7 @@ def get_index_catalog() -> List[dict]:
 def _fetch_yfinance_index(
     src_symbol: str, code: str, start_date: Optional[str]
 ) -> List[DailyKlineRecord]:
-    """用 yfinance 抓指数日线。start_date=None → period='max' 全量。
+    """用 yfinance 抓指数日线。start_date=None → 全量。
 
     增量(start_date 非空)时向前多取一段缓冲窗口: yfinance history(start=...)
     含 start_date 当天, 但该行是窗口首行、没有前一根 bar 可算 preclose, 会得到
@@ -84,20 +83,20 @@ def _fetch_yfinance_index(
     把"非空 preclose → null"判为销毁并拒写, 导致指数增量永久停更(2026-07 HSI
     卡在 07-02 达 12 天即此因)。故向前挪 15 自然日取数为 start_date 当天播种
     prev_close, 算完 preclose 再过滤回 date >= start_date 落库。
-    """
-    import yfinance as yf
 
-    t = yf.Ticker(src_symbol)
+    原始拉取经 YFinanceAdapter.fetch_index_history(R4-S3:updater 不再
+    直碰 yfinance SDK)。"""
+    from backend.adapters.yfinance_adapter import YFinanceAdapter
+
+    buffer_start = None
     if start_date:
         # 15 自然日足够覆盖任意港/美市连续休市(含农历新年),保证 start_date
         # 之前至少有一根 bar 播种 prev_close。
         buffer_start = (
             pd.Timestamp(start_date) - pd.Timedelta(days=15)
         ).strftime("%Y-%m-%d")
-        df = t.history(start=buffer_start, auto_adjust=False)
-    else:
-        df = t.history(period="max", auto_adjust=False)
 
+    df = YFinanceAdapter().fetch_index_history(src_symbol, buffer_start)
     if df.empty:
         return []
 
@@ -131,51 +130,18 @@ def _fetch_yfinance_index(
 def _fetch_baostock_index(
     src_symbol: str, code: str, start_date: Optional[str]
 ) -> List[DailyKlineRecord]:
-    """用 baostock 抓指数日线(指数字段集比个股窄,单独取)。"""
-    import baostock as bs
+    """用 baostock 抓指数日线(指数字段集比个股窄,adapter 单独封装)。
 
-    from backend.adapters.baostock_adapter import _result_to_df
+    经 BaoStockAdapter.fetch_index_kline —— 走看门狗 + 会话管理
+    (R4-S3:裸 recv 永久阻塞曾致 1.5h/8.7h 事故,指数全历史抓取
+    同样暴露于该事故面,不得绕过 adapter)。"""
+    from backend.adapters.baostock_adapter import BaoStockAdapter
 
-    lg = bs.login()
-    try:
-        if lg.error_code != "0":
-            raise RuntimeError(f"baostock login failed: {lg.error_msg}")
-        rs = bs.query_history_k_data_plus(
-            src_symbol,
-            _BS_INDEX_FIELDS,
-            start_date=start_date or DEFAULT_START,
-            frequency="d",
-        )
-        df = _result_to_df(rs)
-    finally:
-        bs.logout()
-
-    if df.empty:
-        return []
-
-    num_cols = ["open", "high", "low", "close", "preclose", "volume", "amount", "pctChg"]
-    for col in num_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    records: List[DailyKlineRecord] = []
-    for _, row in df.iterrows():
-        data = {
-            "date": str(row["date"]),
-            "code": code,
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
-            "volume": float(row["volume"]) if pd.notna(row.get("volume")) else 0.0,
-            "amount": float(row["amount"]) if pd.notna(row.get("amount")) else 0.0,
-        }
-        if pd.notna(row.get("preclose")):
-            data["preclose"] = float(row["preclose"])
-        if pd.notna(row.get("pctChg")):
-            data["pctChg"] = float(row["pctChg"])
-        records.append(DailyKlineRecord(**data))
-    return records
+    return BaoStockAdapter().fetch_index_kline(
+        src_symbol,
+        start_date=start_date or DEFAULT_START,
+        code=code,
+    )
 
 
 def _fetch_index(item: dict, start_date: Optional[str]) -> List[DailyKlineRecord]:

@@ -16,15 +16,15 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from backend.config import MARKET_DIR
-
-_INDEX_PATH = MARKET_DIR / "A" / "index" / "CSI300.parquet"
-
 
 @lru_cache(maxsize=1)
 def _load_csi300() -> pd.DataFrame:
-    """一次加载 CSI300 历史,升序排列。"""
-    df = pd.read_parquet(_INDEX_PATH)
+    """一次加载 CSI300 历史(DuckDBStore v_a_index 视图,ADR-0002),升序。"""
+    from services.market_data.duckdb_store import get_store
+
+    df = get_store().query_index_bars("A", "CSI300")
+    if df.empty:
+        return df
     df = df.sort_values("date").reset_index(drop=True)
     df["date"] = df["date"].astype(str)
     return df
