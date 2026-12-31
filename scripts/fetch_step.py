@@ -46,12 +46,16 @@ def step_adjust():
 
 
 def step_dividends():
-    from backend.adapters.baostock_adapter import BaoStockAdapter
+    # R5 收尾修正:分红必须走 EastMoney 单接口(f43d1c5,一次返回全历史;
+    # BaoStock query_dividend_data 的 year="" 实测只回最近一年 —— 2026-12-31
+    # 远端首建踩坑:600519.SH 仅 2 条 2026 记录,min_div_years=5 全灭,
+    # 筛选链 dividend stage passed=0 → 回测 0 交易)。
+    from backend.adapters.eastmoney_adapter import EastMoneyAdapter
     from backend.repositories.market_repo import MarketRepository
     from backend.config import DATA_DIR
     from backend.repositories.base import write_models_as_parquet
 
-    adapter = BaoStockAdapter()
+    adapter = EastMoneyAdapter()
     repo = MarketRepository(
         DATA_DIR / "market" / "A" / "daily",
         DATA_DIR / "market" / "A" / "adjust_factor",
@@ -59,28 +63,24 @@ def step_dividends():
     codes = repo.list_codes()
     div_dir = DATA_DIR / "market" / "A" / "dividend"
     div_dir.mkdir(parents=True, exist_ok=True)
-    adapter.login()
     written, failed = 0, 0
     import time
 
     t0 = time.time()
-    try:
-        for idx, code in enumerate(codes, 1):
-            try:
-                records = adapter.fetch_dividends(code)
-                if records:
-                    write_models_as_parquet(
-                        div_dir / f"{code}.parquet", records, sort_by="date"
-                    )
-                    written += 1
-                if idx % 500 == 0:
-                    mark(f"dividends {idx}/{len(codes)}")
-            except Exception as e:  # noqa: BLE001
-                failed += 1
-                if failed <= 5:
-                    log.warning(f"dividend {code} failed: {e}")
-    finally:
-        adapter.logout()
+    for idx, code in enumerate(codes, 1):
+        try:
+            records = adapter.fetch_dividends(code)
+            if records:
+                write_models_as_parquet(
+                    div_dir / f"{code}.parquet", records, sort_by="date"
+                )
+                written += 1
+            if idx % 500 == 0:
+                mark(f"dividends {idx}/{len(codes)}")
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            if failed <= 5:
+                log.warning(f"dividend {code} failed: {e}")
     mark("dividends done")
     return {"written": written, "failed": failed, "elapsed": round(time.time() - t0)}
 
