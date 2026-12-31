@@ -63,6 +63,10 @@ def main():
     #    (circulating_shares 依赖 indicator 视图,必须在财务之后)
     ok &= step("财务 4 表同步(EastMoney)", _financial)
 
+    # 2.5:分红事件(baostock,全历史;min_div_years 门槛依赖,缺失 = 全市场
+    #      股票被 dividend 过滤器筛掉 → screen 0 命中,2026-12-30 远端定位)
+    ok &= step("分红事件(baostock)", _dividends)
+
     # 3:指数(周线引擎仅需 CSI300;HSI/恒科属 HK 部署范围)
     ok &= step("沪深300 指数", _index)
 
@@ -96,6 +100,43 @@ def _circulating():
     )
 
     return update_circulating_shares()
+
+
+def _dividends():
+    """分红事件全量(baostock;A股 ~5100 只有分红史,单 session 复用)。"""
+    from backend.adapters.baostock_adapter import BaoStockAdapter
+    from backend.repositories.market_repo import MarketRepository
+    from backend.config import DATA_DIR
+    from backend.repositories.base import write_models_as_parquet
+    import time
+
+    adapter = BaoStockAdapter()
+    repo = MarketRepository(
+        DATA_DIR / "market" / "A" / "daily",
+        DATA_DIR / "market" / "A" / "adjust_factor",
+    )
+    codes = repo.list_codes()
+    div_dir = DATA_DIR / "market" / "A" / "dividend"
+    div_dir.mkdir(parents=True, exist_ok=True)
+    adapter.login()
+    t0 = time.time()
+    written, failed = 0, 0
+    try:
+        for idx, code in enumerate(codes, 1):
+            try:
+                records = adapter.fetch_dividends(code)
+                if records:
+                    write_models_as_parquet(
+                        div_dir / f"{code}.parquet", records, sort_by="date"
+                    )
+                    written += 1
+                if idx % 500 == 0:
+                    print(f"  dividends {idx}/{len(codes)} written={written}")
+            except Exception:
+                failed += 1
+    finally:
+        adapter.logout()
+    return {"written": written, "failed": failed, "elapsed": round(time.time() - t0)}
 
 
 def _financial():
