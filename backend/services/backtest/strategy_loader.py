@@ -27,6 +27,22 @@ def load_strategy_from_file(filepath: Path) -> list[type]:
     return strategies
 
 
+def resolve_strategy_class(filepath, class_name: str, *, not_found_exc=None) -> type:
+    """加载策略文件并按类名取策略类(R5-W(b):三处拷贝收拢)。
+
+    未命中类名时:传 ``not_found_exc``(如 router 预构造的 HTTPException)
+    则抛该异常,否则抛 ValueError。"""
+    cls = next(
+        (c for c in load_strategy_from_file(filepath) if c.__name__ == class_name),
+        None,
+    )
+    if cls is None:
+        if not_found_exc is not None:
+            raise not_found_exc
+        raise ValueError(f"Strategy class {class_name} not found in {filepath}")
+    return cls
+
+
 def scan_strategies(directory: Path) -> list[dict]:
     directory = Path(directory)
     results = []

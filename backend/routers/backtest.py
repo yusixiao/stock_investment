@@ -18,7 +18,7 @@ from services.backtest.execution import (
     submit_backtest,
 )
 from services.backtest.market_filter import apply_market_filter, resolve_data_market
-from services.backtest.strategy_loader import load_strategy_from_file, scan_strategies
+from services.backtest.strategy_loader import resolve_strategy_class, scan_strategies
 from services.backtest.task_manager import task_manager
 
 
@@ -73,13 +73,14 @@ def api_run_backtest(body: dict = Body(...)):
         param_overrides = body.get("param_overrides", {})
         overrides = param_overrides.get(class_name, {})
 
-    classes = load_strategy_from_file(filepath)
-    cls = next((c for c in classes if c.__name__ == class_name), None)
-    if cls is None:
-        raise HTTPException(
+    cls = resolve_strategy_class(
+        filepath,
+        class_name,
+        not_found_exc=HTTPException(
             status_code=400,
             detail=f"Strategy class {class_name} not found in {filepath}",
-        )
+        ),
+    )
     # 扁平 pipeline_info: {strategy_class, params}(由 task_manager 内部构造)
     defaults = {k: v["default"] for k, v in getattr(cls, "params", {}).items()}
     merged_params = {**defaults, **overrides}
@@ -205,13 +206,14 @@ def api_scan_radar(body: dict = Body(...)):
         )
 
     filepath = Path(filepath_str)
-    classes = load_strategy_from_file(filepath)
-    cls = next((c for c in classes if c.__name__ == class_name), None)
-    if cls is None:
-        raise HTTPException(
+    cls = resolve_strategy_class(
+        filepath,
+        class_name,
+        not_found_exc=HTTPException(
             status_code=400,
             detail=f"Strategy class {class_name} not found in {filepath_str}",
-        )
+        ),
+    )
 
     intrinsic_frequency = getattr(cls, "frequency", "daily") or "daily"
     # 频率冲突兜底:非日频策略 + yesterday 单日窗口无意义

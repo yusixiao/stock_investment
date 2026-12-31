@@ -19,7 +19,7 @@ from services.backtest import data_cache
 from services.backtest.data_snapshot import create_snapshot
 from services.backtest.engine import BacktestEngine
 from services.backtest.market_filter import resolve_data_market
-from services.backtest.strategy_loader import load_strategy_from_file
+from services.backtest.strategy_loader import resolve_strategy_class
 from services.backtest.task_manager import TaskManager, task_manager
 from services.market_data.stock_index import get_name as get_stock_name
 
@@ -103,15 +103,7 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
     MarketBundle,价格序列按时间窗装配(docs/plans/2026-12-29-weekly-streaming.md)。
     """
     manager = task_manager or globals()["task_manager"]
-    classes = load_strategy_from_file(Path(spec.filepath))
-    strategy_cls = next(
-        (candidate for candidate in classes if candidate.__name__ == spec.strategy_class),
-        None,
-    )
-    if strategy_cls is None:
-        raise ValueError(
-            f"Strategy class {spec.strategy_class} not found in {spec.filepath}"
-        )
+    strategy_cls = resolve_strategy_class(Path(spec.filepath), spec.strategy_class)
 
     strategy = strategy_cls(param_overrides=spec.params)
     data_market = resolve_data_market(spec.market)
@@ -136,27 +128,23 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
                 granularity=stream_granularity,
             )
             data_latest_date = scan_result["data_latest_date"]
-            return {
-                "hits": scan_result["hits"],
-                "total_scanned": scan_result["all_symbols_count"],
-                "lookback_used": spec.lookback_used or "custom",
-                "date_range": {"start": spec.start_date, "end": spec.end_date},
-                "data_latest_date": data_latest_date,
-                "strategy_class": spec.strategy_class,
-                "strategy_name": spec.strategy_name or getattr(strategy_cls, "name", None) or spec.strategy_class,
-                "frequency": spec.frequency or getattr(strategy, "frequency", None),
-                "data_context": {
+            return build_scan_payload(
+                spec, strategy, strategy_cls,
+                hits=scan_result["hits"],
+                total_scanned=scan_result["all_symbols_count"],
+                data_latest_date=data_latest_date,
+                data_context={
                     "market": data_market,
                     "data_as_of": data_latest_date,
                     "stale": False,
                     "mode": "stream",
                 },
-                "data_provenance": {
+                data_provenance={
                     "refresh_id": None,
                     "generation": None,
                     "market_version": None,
                 },
-            }
+            )
         from services.backtest.streaming_run import streaming_run
 
         result = streaming_run(
@@ -212,30 +200,57 @@ def execute_backtest(spec: ExecutionSpec, *, task_id: str | None = None,
     )
     if spec.mode is ExecutionMode.SCAN:
         scan_result = engine.run_scan()
-        data_latest_date = ""
-        for frame in bundle.stock_data.values():
-            if frame is not None and not frame.empty:
-                latest = str(frame["date"].iloc[-1])
-                data_latest_date = max(data_latest_date, latest)
-        return {
-            "hits": aggregate_scan_hits(
+        return build_scan_payload(
+            spec, strategy, strategy_cls,
+            hits=aggregate_scan_hits(
                 scan_result["events"], snapshot.sliced.stock_data, spec.market
             ),
-            "total_scanned": scan_result["all_symbols_count"],
-            "lookback_used": spec.lookback_used or "custom",
-            "date_range": {"start": spec.start_date, "end": spec.end_date},
-            "data_latest_date": data_latest_date,
-            "strategy_class": spec.strategy_class,
-            "strategy_name": spec.strategy_name or getattr(strategy_cls, "name", None) or spec.strategy_class,
-            "frequency": spec.frequency or getattr(strategy, "frequency", None),
-            "data_context": snapshot.data_context(),
-            "data_provenance": {
+            total_scanned=scan_result["all_symbols_count"],
+            data_latest_date=_latest_date_from(bundle.stock_data),
+            data_context=snapshot.data_context(),
+            data_provenance={
                 "refresh_id": snapshot.refresh_id,
                 "generation": snapshot.generation,
                 "market_version": snapshot.market_version,
             },
-        }
+        )
     return engine.run()
+
+
+def _latest_date_from(stock_data: dict) -> str:
+    """stock_data 全市场最新交易日(R5-W:resident/stream 单一实现)。"""
+    latest = ""
+    for frame in stock_data.values():
+        if frame is not None and not frame.empty:
+            latest = max(latest, str(frame["date"].iloc[-1]))
+    return latest
+
+
+def build_scan_payload(
+    spec,
+    strategy,
+    strategy_cls,
+    *,
+    hits: list,
+    total_scanned: int,
+    data_latest_date: str,
+    data_context: dict,
+    data_provenance: dict,
+) -> dict:
+    """SCAN 结果公共载荷(10-key)—— resident/stream 只注入数据来源差异
+    (R5-W(a):两段逐行重复的 payload 组装收拢,防模式漂移)。"""
+    return {
+        "hits": hits,
+        "total_scanned": total_scanned,
+        "lookback_used": spec.lookback_used or "custom",
+        "date_range": {"start": spec.start_date, "end": spec.end_date},
+        "data_latest_date": data_latest_date,
+        "strategy_class": spec.strategy_class,
+        "strategy_name": spec.strategy_name or getattr(strategy_cls, "name", None) or spec.strategy_class,
+        "frequency": spec.frequency or getattr(strategy, "frequency", None),
+        "data_context": data_context,
+        "data_provenance": data_provenance,
+    }
 
 
 def submit_backtest(spec: ExecutionSpec, *, task_manager: TaskManager | None = None) -> str:

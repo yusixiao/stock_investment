@@ -63,13 +63,8 @@ def streaming_scan(
 
     assert last_parts is not None
     last_stock = last_parts["stock_data"]
-    # 末窗最新交易日(公共契约;替代旧的 _last_stock_data 私有键遍历)
-    data_latest_date = ""
-    for frame in last_stock.values():
-        if frame is not None and not frame.empty:
-            data_latest_date = max(data_latest_date, str(frame["date"].iloc[-1]))
     # 函数内 import:execution 也在运行时延迟 import 本模块(断循环依赖)
-    from services.backtest.execution import aggregate_scan_hits
+    from services.backtest.execution import aggregate_scan_hits, _latest_date_from
 
     return {
         "events": events,
@@ -77,5 +72,5 @@ def streaming_scan(
         "all_symbols_count": all_symbols_count,
         # hits 在 scan 驱动器内一次聚合(消费方不再各自 aggregate + 钻私有键)
         "hits": aggregate_scan_hits(events, last_stock, market),
-        "data_latest_date": data_latest_date,
+        "data_latest_date": _latest_date_from(last_stock),
     }

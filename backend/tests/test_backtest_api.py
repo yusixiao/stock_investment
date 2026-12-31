@@ -42,7 +42,7 @@ class TestBacktestRun:
         assert resp.status_code == 400
 
     @patch("routers.backtest.submit_backtest", return_value="full-task")
-    @patch("routers.backtest.load_strategy_from_file")
+    @patch("services.backtest.strategy_loader.load_strategy_from_file")
     def test_run_submits_full_execution_with_legacy_payload(
         self, mock_loader, mock_submit
     ):
@@ -86,7 +86,7 @@ class TestBacktestRun:
 
     @patch("routers.backtest.submit_backtest", return_value="scan-task")
     @patch("routers.backtest.data_cache.get_market")
-    @patch("routers.backtest.load_strategy_from_file")
+    @patch("services.backtest.strategy_loader.load_strategy_from_file")
     def test_scan_submits_scan_execution_with_resolved_dates(
         self, mock_loader, mock_load, mock_submit
     ):
@@ -251,7 +251,7 @@ class TestBacktestRun:
     @patch("routers.backtest._wait_for_data")
     @patch("services.backtest.data_cache.get_status")
     @patch("services.backtest.data_cache.get_market")
-    @patch("routers.backtest.load_strategy_from_file", return_value=[])
+    @patch("services.backtest.strategy_loader.load_strategy_from_file", return_value=[])
     def test_scan_result_contains_snapshot_context(
         self,
         mock_loader,
@@ -300,8 +300,8 @@ class TestBacktestRun:
 
         with patch.object(
             execution,
-            "load_strategy_from_file",
-            return_value=[_ScanStrategy],
+            "resolve_strategy_class",
+            return_value=_ScanStrategy,
         ), patch.object(execution, "BacktestEngine", return_value=fake_engine):
             resp = client.post(
                 "/api/backtest/scan-radar",
@@ -354,7 +354,7 @@ class TestBacktestRun:
     @patch("routers.backtest.apply_market_filter", return_value=["TEST.SH"])
     @patch("routers.backtest._wait_for_data")
     @patch("services.backtest.data_cache.get_market", return_value=None)
-    @patch("routers.backtest.load_strategy_from_file")
+    @patch("services.backtest.strategy_loader.load_strategy_from_file")
     def test_scan_does_not_implicitly_load_missing_cache(
         self, mock_loader, mock_load, mock_wait, mock_filter
     ):
@@ -372,8 +372,8 @@ class TestBacktestRun:
 
         with patch.object(
             execution,
-            "load_strategy_from_file",
-            return_value=[_ScanStrategy],
+            "resolve_strategy_class",
+            return_value=_ScanStrategy,
         ):
             resp = client.post(
                 "/api/backtest/scan-radar",
