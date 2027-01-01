@@ -17,6 +17,8 @@ lifespan 中驱动 mcp.session_manager(见 main.py)。
 
 from __future__ import annotations
 
+import json
+
 from mcp.server.mcpserver import MCPServer  # mcp 2.x(fastapi>=0.128)
 
 from routers.backtest import (
@@ -44,11 +46,12 @@ mcp = MCPServer(
 
 
 @mcp.tool()
-def list_strategies() -> list[dict]:
+def list_strategies() -> str:
     """列出全部已部署策略:类名 / 中文描述 / 频率 / params 全集与默认值 / 文件路径。
 
-    回测或扫描前先调用本工具,选择 strategy_class 并按 params 语义构造覆盖参数。"""
-    return api_list_strategies()
+    回测或扫描前先调用本工具,选择 strategy_class 并按 params 语义构造覆盖参数。
+    返回 JSON 字符串(list[策略对象]:name/description/frequency/params/filepath/class_name)。"""
+    return json.dumps(api_list_strategies(), ensure_ascii=False)
 
 
 def _resolve_filepath(strategy_class: str) -> str:
@@ -82,7 +85,8 @@ def run_backtest(
     market:"A" | "HK" | "HK_CONNECT"(收敛到港股通成分股交集)| "US"。
     ⚠️ stream 部署(DSA_BUNDLE_MODE=stream,如当前远端)仅支持 "A";
     HK/US 走 resident 模式(需要 MarketBundle 预载,大内存部署)。
-    用 get_backtest_result(task_id) 轮询;2C 部署一轮约 12~15 分钟。"""
+    用 get_backtest_result(task_id) 轮询;2C 部署一轮约 12~15 分钟。
+    返回 JSON 字符串 {"task_id", "status"}。"""
     body = {
         "strategy_class": strategy_class,
         "filepath": _resolve_filepath(strategy_class),
@@ -92,28 +96,37 @@ def run_backtest(
         "market": market,
         "symbols": symbols,
     }
-    return api_run_backtest(body)
+    return json.dumps(api_run_backtest(body), ensure_ascii=False)
 
 
 @mcp.tool()
-def get_backtest_result(task_id: str) -> dict:
-    """取回测任务状态与结果:metrics(ann/mdd/sharpe 等)、equity_curve、
-    raw_trades、data_context(mode/market/data_as_of)。
+def get_backtest_result(task_id: str) -> str:
+    """取回测任务状态与结果(已扁平化):status / error / metrics(ann/mdd/
+    sharpe 等)/ equity_curve / raw_trades / end_prices / data_context
+    (mode/market/data_as_of)。
 
     task 不存在返回 404 错误;status=running 时继续轮询。"""
-    return api_backtest_result(task_id)
+    payload = api_backtest_result(task_id)
+    inner = payload.get("result") or {}
+    flat = {
+        "task_id": payload.get("task_id"),
+        "status": payload.get("status"),
+        "error": payload.get("error"),
+        **inner,
+    }
+    return json.dumps(flat, ensure_ascii=False, default=str)
 
 
 @mcp.tool()
-def get_task_status(task_id: str) -> dict:
+def get_task_status(task_id: str) -> str:
     """轻量查任务状态(不携带结果载荷)。"""
-    return api_backtest_status(task_id)
+    return json.dumps(api_backtest_status(task_id), ensure_ascii=False)
 
 
 @mcp.tool()
-def list_tasks() -> list[dict]:
+def list_tasks() -> str:
     """列出全部历史回测/扫描任务(供 Agent 引用或续查)。"""
-    return api_list_tasks()
+    return json.dumps(api_list_tasks(), ensure_ascii=False)
 
 
 @mcp.tool()
@@ -126,7 +139,8 @@ def scan_radar(
     """策略雷达扫描(选股,无 trader):提交 lookback 窗口的全市场 screen 扫描。
 
     lookback:"yesterday"|"1m"|"1y"|"3y"|"5y"(无 6m;全市场扫描,不支持 symbols 子集)。
-    结果用 get_scan_radar_result(task_id) 轮询,返回 hits 命中列表与 data_latest_date。"""
+    结果用 get_scan_radar_result(task_id) 轮询,返回 hits 命中列表与 data_latest_date。
+    返回 JSON 字符串 {"task_id", "status"}。"""
     body = {
         "strategy_class": strategy_class,
         "filepath": _resolve_filepath(strategy_class),
@@ -134,10 +148,10 @@ def scan_radar(
         "lookback": lookback,
         "market": market,
     }
-    return api_scan_radar(body)
+    return json.dumps(api_scan_radar(body), ensure_ascii=False)
 
 
 @mcp.tool()
-def get_scan_radar_result(task_id: str) -> dict:
+def get_scan_radar_result(task_id: str) -> str:
     """取雷达扫描结果:hits(命中股列表)与 data_latest_date 等。"""
-    return api_scan_radar_result(task_id)
+    return json.dumps(api_scan_radar_result(task_id), ensure_ascii=False, default=str)

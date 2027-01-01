@@ -89,11 +89,14 @@ async def lifespan(app: FastAPI):
 
     start_scheduler()
 
-    # MCP(AGENTS.md「产品定位」):确定性核心的 Agent 工具面,挂在 /mcp。
-    # session_manager 生命周期由主 lifespan 驱动(挂载的子 app 不会自动生效)。
+    # MCP(AGENTS.md「产品定位」):确定性核心的 Agent 工具面。
+    # 官方模式(docs/run/asgi.md):mount("/", mcp_app) 注册在 REST 路由之后、
+    # SPA catch-all 之前(Mount 子路由仅 /mcp,不匹配时 fall through 到
+    # catch-all;lifespan 进入 mcp.session_manager.run() —— mount 子 app 的
+    # 自带 lifespan 不会运行)。
     from backend.mcp_server import mcp as mcp_server
 
-    app.mount("/mcp", mcp_server.streamable_http_app())
+    app.mount("/", mcp_server.streamable_http_app())
     async with mcp_server.session_manager.run():
         yield
     shutdown_scheduler()
