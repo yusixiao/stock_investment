@@ -69,6 +69,26 @@ def _resolve_filepath(strategy_class: str) -> str:
     return matches[0]["filepath"]
 
 
+def _build_spec(
+    strategy_class: str,
+    start_date: str,
+    end_date: str,
+    params: dict | None,
+    market: str,
+    symbols: list[str] | None = None,
+) -> dict:
+    """构造 router 层 run body(路径解析 + 字段收敛,两个 tool 共用)。"""
+    return {
+        "strategy_class": strategy_class,
+        "filepath": _resolve_filepath(strategy_class),
+        "params": params or {},
+        "start_date": start_date,
+        "end_date": end_date,
+        "market": market,
+        "symbols": symbols,
+    }
+
+
 @mcp.tool()
 def run_backtest(
     strategy_class: str,
@@ -77,7 +97,7 @@ def run_backtest(
     params: dict | None = None,
     market: str = "A",
     symbols: list[str] | None = None,
-) -> dict:
+) -> str:
     """提交一次确定性回测(异步任务),返回 {"task_id", "status"}。
 
     strategy_class:来自 list_strategies;start_date/end_date:"YYYY-MM-DD"。
@@ -87,15 +107,10 @@ def run_backtest(
     HK/US 走 resident 模式(需要 MarketBundle 预载,大内存部署)。
     用 get_backtest_result(task_id) 轮询;2C 部署一轮约 12~15 分钟。
     返回 JSON 字符串 {"task_id", "status"}。"""
-    body = {
-        "strategy_class": strategy_class,
-        "filepath": _resolve_filepath(strategy_class),
-        "params": params or {},
-        "start_date": start_date,
-        "end_date": end_date,
-        "market": market,
-        "symbols": symbols,
-    }
+    body = _build_spec(
+        strategy_class=strategy_class, start_date=start_date, end_date=end_date,
+        params=params, market=market, symbols=symbols,
+    )
     return json.dumps(api_run_backtest(body), ensure_ascii=False)
 
 
@@ -155,3 +170,55 @@ def scan_radar(
 def get_scan_radar_result(task_id: str) -> str:
     """取雷达扫描结果:hits(命中股列表)与 data_latest_date 等。"""
     return json.dumps(api_scan_radar_result(task_id), ensure_ascii=False, default=str)
+
+
+@mcp.tool()
+def sweep_backtest(
+    strategy_class: str,
+    start_date: str,
+    end_date: str,
+    param_grid: list[dict],
+    market: str = "A",
+) -> str:
+    """参数扫描:同一策略/窗口批量跑 N 组参数(串行,最多 30 组),按年化排序汇总。
+
+    参数搜索的正确用法:先 run_backtest 摸底 → 用 param_grid 有假设地扫参数 →
+    **换窗口复验再下结论**(避免过拟合;单窗口最优参数不可直接采信)。
+    返回 JSON 字符串 {"task_id", "status"};结果用 get_sweep_result(task_id)
+    轮询:逐组 {params, task_id, status, annualized_return, ...} + best。
+
+    2C 部署每组约 12~15 分钟,30 组 ≈ 6~7.5 小时;建议 grid 从粗到细。"""
+    from services.backtest.execution import ExecutionSpec, submit_sweep
+    from services.backtest.task_manager import task_manager
+
+    spec = ExecutionSpec(
+        mode="full",
+        filepath=_resolve_filepath(strategy_class),
+        strategy_class=strategy_class,
+        params={},
+        market=market,
+        start_date=start_date,
+        end_date=end_date,
+        task_type="sweep",
+    )
+    sweep_id = submit_sweep(spec, param_grid, task_manager=task_manager)
+    return json.dumps({"task_id": sweep_id, "status": "running", "grid_size": len(param_grid)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def get_sweep_result(task_id: str) -> str:
+    """取参数扫描进度与汇总:status / total / done / best(最优参数组)/
+    results(逐组 params+task_id+annualized_return+sharpe+n_trades)。
+
+    status=running 时只返回已完成的组(增量可见),继续轮询至 success。"""
+    from services.backtest.task_manager import task_manager
+
+    payload = task_manager.get_result(task_id) or {}
+    inner = payload.get("result") or {}
+    flat = {
+        "task_id": task_id,
+        "status": payload.get("status"),
+        "error": payload.get("error"),
+        **inner,
+    }
+    return json.dumps(flat, ensure_ascii=False, default=str)

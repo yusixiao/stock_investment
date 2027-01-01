@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -284,3 +285,120 @@ def submit_backtest(spec: ExecutionSpec, *, task_manager: TaskManager | None = N
 
     threading.Thread(target=run_task, daemon=True).start()
     return task_id
+
+
+# ---------- 参数扫描(参数批量编排;R5 后 Agent 化第二工具) ----------
+
+def submit_sweep(
+    spec: ExecutionSpec,
+    param_grid: list[dict],
+    *,
+    task_manager: TaskManager | None = None,
+) -> str:
+    """参数扫描:同一策略/窗口按 param_grid 串行跑 N 组回测,汇总对比载荷。
+
+    - 每组参数创建独立子任务(复用 submit_backtest 完整审计链);
+    - 编排任务自身也是 task(sweep 类型),轮询可见进度 i/N 与逐组结果;
+    - 子任务串行执行(2C 部署资源约束;不并行挤内存)。
+
+    param_grid:每组是「完整 params 覆盖」的列表,如
+      [{"min_div_yield": 0.03}, {"min_div_yield": 0.05}]。
+    汇总载荷 get_sweep_result:
+      {status, total, done, best, results: [{index, params, task_id, status,
+        error?, annualized_return?, max_drawdown?, sharpe?, n_trades?}]}
+    """
+    if not param_grid or not isinstance(param_grid, list):
+        raise ValueError("param_grid must be a non-empty list of param dicts")
+    if len(param_grid) > 30:
+        raise ValueError(f"param_grid too large ({len(param_grid)}); max 30 per sweep")
+
+    manager = task_manager or globals()["task_manager"]
+    sweep_id = manager.create_task(
+        task_type="sweep",
+        strategy_class=spec.strategy_class,
+        strategy_name=spec.strategy_name,
+        params={"grid_size": len(param_grid)},
+        market=spec.market,
+        start_date=spec.start_date,
+        end_date=spec.end_date,
+        log_dir=str(spec.log_dir or LOG_DIR / "sweep"),
+    )
+
+    def run_sweep() -> None:
+        results: list[dict] = []
+        done = 0
+        try:
+            for i, params in enumerate(param_grid):
+                sub_spec = ExecutionSpec(
+                    mode=spec.mode,
+                    filepath=spec.filepath,
+                    strategy_class=spec.strategy_class,
+                    strategy_name=spec.strategy_name,
+                    params=dict(params or {}),
+                    frequency=spec.frequency,
+                    market=spec.market,
+                    symbols=spec.symbols,
+                    start_date=spec.start_date,
+                    end_date=spec.end_date,
+                    task_type=f"sweep[{i}]",
+                    log_dir=spec.log_dir,
+                )
+                sub_id = submit_backtest(sub_spec, task_manager=manager)
+                entry: dict = {"index": i, "params": params, "task_id": sub_id}
+                # 串行等待子任务完成(轮询自身状态表,与 Agent 侧语义一致)
+                while True:
+                    st = manager.get_status(sub_id) or {}
+                    if st.get("status") in ("success", "failed"):
+                        break
+                    time.sleep(5)
+                if st.get("status") == "success":
+                    # complete_task 的 payload 会包一层 result 键(decode
+                    # 语义),取 metrics 需两层穿透
+                    metrics: dict = {}
+                    inner: dict = {}
+                    for _ in range(10):
+                        result = manager.get_result(sub_id) or {}
+                        payload = result.get("result") or {}
+                        if isinstance(payload, dict) and "result" in payload:
+                            payload = payload.get("result") or {}
+                        inner = payload if isinstance(payload, dict) else {}
+                        metrics = inner.get("metrics") or {}
+                        if metrics:
+                            break
+                        time.sleep(0.2)
+                    entry.update(
+                        status="success",
+                        annualized_return=metrics.get("annualized_return"),
+                        max_drawdown=metrics.get("max_drawdown"),
+                        sharpe=metrics.get("sharpe_ratio"),
+                        n_trades=len(inner.get("raw_trades") or []),
+                    )
+                else:
+                    failed_result = manager.get_result(sub_id) or {}
+                    entry.update(
+                        status="failed",
+                        error=str(failed_result.get("error") or "")[:300],
+                    )
+                results.append(entry)
+                done += 1
+                manager.update_progress(sweep_id, done, len(param_grid), f"sweep {done}/{len(param_grid)}")
+
+            summary = sorted(
+                (r for r in results if r.get("status") == "success"),
+                key=lambda r: (r.get("annualized_return") or -9e9),
+                reverse=True,
+            )
+            manager.complete_task(
+                sweep_id,
+                safe_json({
+                    "total": len(param_grid),
+                    "done": done,
+                    "best": summary[0]["params"] if summary else None,
+                    "results": results,
+                }),
+            )
+        except Exception as exc:
+            manager.fail_task(sweep_id, f"sweep aborted at {done}/{len(param_grid)}: {exc}")
+
+    threading.Thread(target=run_sweep, daemon=True).start()
+    return sweep_id
