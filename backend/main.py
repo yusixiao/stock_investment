@@ -107,29 +107,41 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Stock Investment Platform", lifespan=lifespan)
 
 
-@app.middleware("http")
-async def mcp_bearer_auth(request, call_next):
-    """/mcp Bearer token 校验(外网 Caddy 网关透传 Authorization 头)。
+class MCPBearerAuthMiddleware:
+    """/mcp Bearer token 校验(纯 ASGI,外网 Caddy 网关透传 Authorization 头)。
 
     token 复用网关既有 TG_PROXY_TOKEN 的值,本服务经 env STOCKINV_MCP_TOKEN
-    注入同一值(compose 文件引用宿主 .env,不落仓库)。未设置 env 时 /mcp
-    仅限本机回环访问(开发态;生产部署必须配置)。其余路径不受影响。"""
-    path = request.url.path
-    token = os.getenv("STOCKINV_MCP_TOKEN")
-    if path.startswith("/mcp"):
-        if token:
-            auth = request.headers.get("authorization", "")
-            if auth != f"Bearer {token}":
-                return JSONResponse({"detail": "unauthorized"}, status_code=401)
-        elif request.client and request.client.host not in ("127.0.0.1", "::1"):
-            return JSONResponse(
+    注入同一值(compose 引用宿主 .env,不落仓库)。未设置 env 时 /mcp 仅限
+    本机回环访问(开发态;生产部署必须配置)。其余路径不受影响。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/mcp"):
+            token = os.getenv("STOCKINV_MCP_TOKEN")
+            client_host = (scope.get("client") or ("",))[0]
+            allowed = bool(token) or client_host in ("127.0.0.1", "::1")
+            if allowed:
+                if token:
+                    headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+                    if headers.get("authorization") != f"Bearer {token}":
+                        resp = JSONResponse({"detail": "unauthorized"}, status_code=401)
+                        await resp(scope, receive, send)
+                        return
+                await self.app(scope, receive, send)
+                return
+            resp = JSONResponse(
                 {"detail": "/mcp requires STOCKINV_MCP_TOKEN (no token configured; "
                  "local-only)"},
                 status_code=401,
             )
-    return await call_next()
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
+app.add_middleware(MCPBearerAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
