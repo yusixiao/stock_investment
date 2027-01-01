@@ -29,6 +29,9 @@ services:
       # ---- 调度/存储 ----
       DSA_PORTFOLIO_DB: /app/data/portfolio.db
       TZ: Asia/Shanghai
+      # ---- MCP 外网认证(值与网关 TG_PROXY_TOKEN 一致;由宿主 .env 提供,
+      # 不落仓库。缺省为空 → /mcp 仅限回环访问,守护见 main.py 中间件)----
+      STOCKINV_MCP_TOKEN: "${STOCKINV_MCP_TOKEN:-}"
     volumes:
       - ../data:/app/data
       - ../logs:/app/logs

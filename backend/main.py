@@ -105,6 +105,30 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Stock Investment Platform", lifespan=lifespan)
 
+
+@app.middleware("http")
+async def mcp_bearer_auth(request, call_next):
+    """/mcp Bearer token 校验(外网 Caddy 网关透传 Authorization 头)。
+
+    token 复用网关既有 TG_PROXY_TOKEN 的值,本服务经 env STOCKINV_MCP_TOKEN
+    注入同一值(compose 文件引用宿主 .env,不落仓库)。未设置 env 时 /mcp
+    仅限本机回环访问(开发态;生产部署必须配置)。其余路径不受影响。"""
+    path = request.url.path
+    token = os.getenv("STOCKINV_MCP_TOKEN")
+    if path.startswith("/mcp"):
+        if token:
+            auth = request.headers.get("authorization", "")
+            if auth != f"Bearer {token}":
+                return JSONResponse({"detail": "unauthorized"}, status_code=401)
+        elif request.client and request.client.host not in ("127.0.0.1", "::1"):
+            return JSONResponse(
+                {"detail": "/mcp requires STOCKINV_MCP_TOKEN (no token configured; "
+                 "local-only)"},
+                status_code=401,
+            )
+    return await call_next()
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
