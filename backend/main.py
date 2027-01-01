@@ -172,7 +172,7 @@ def health_check():
 # ---------- 前端静态托管(生产部署;dist 不存在时本段为 no-op)----------
 # API 路由已在上方注册,优先匹配;mount + SPA catch-all 兜住 /backtest 等
 # 前端路由的刷新请求(返回 index.html,由 react-router 接管)。
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import BASE_DIR
