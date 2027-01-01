@@ -103,7 +103,10 @@ async def lifespan(app: FastAPI):
     # 访问控制,rebinding 白名单只是协议层一致性。
     _mcp_hosts = os.getenv(
         "STOCKINV_MCP_ALLOWED_HOSTS",
-        "127.0.0.1:*,localhost:*,[::1]:*,43.134.123.53.sslip.io:*",
+        "127.0.0.1:*,localhost:*,[::1]:*,"
+        # 2.x 校验是精确匹配或 base:*(前缀);裸域与带端口形态都要给
+        # (Host 头在默认 443 时省略端口,在非常规端口时带端口)
+        "43.134.123.53.sslip.io,43.134.123.53.sslip.io:*",
     ).split(",")
     app.mount(
         "/",
