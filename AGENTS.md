@@ -72,6 +72,21 @@
 (程序消费)> Web(人用调试门面)。**monitoring 路由与前端市场监控 tab 是裁剪后
 的遗留能力,非产品核心**,后续可整体裁剪 —— 新功能不要往监控方向长。
 
+## 🚨 部署铁律(2026-12-31:代码推送后本地/远端不允许有差异)
+
+**唯一部署入口:`./deploy/push_and_deploy.sh`**(勿直接跑 sync 或手工改远端)。
+
+- 脚本做四件事:①断言工作区干净(部署必须来自 git 历史)②push ③sync
+  (打包/镜像/重启)④**代码指纹断言**——`git rev-parse HEAD` 写入
+  `.deploy_fingerprint` → COPY 进镜像 → 远端 cat 比对,6 次重试不匹配即失败。
+- 任何手工改动远端(`/app` 内文件、容器内 pip install)都会造成下一次
+  指纹失配 —— 发现 mismatch 时重跑本脚本,而不是手补远端。
+- 远端机器(43.134.123.53)是**共享 2C/3.6G 服务器**(6 容器共存),
+  stockinv-backend mem_limit=2.5G;**禁止在远端跑 verify_streaming 或任何
+  重计算**(曾三次挂死 SSH),一致性验证走 `deploy_remote.sh verify`(API
+  回测,资源画像安全)或本地跑。
+- 长任务(数据拉取/批量同步)在容器内 `nohup` 后台执行,轮询取结果。
+
 ## 🚨 TODO LIST 规范
 
 任务清单完全由 `todowrite` 工具驱动。规则:①任务开头就建清单 ②每完成一项

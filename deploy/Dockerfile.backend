@@ -15,6 +15,8 @@ RUN pip install --no-cache-dir -r tmp-deps/requirements-server.txt \
 
 COPY backend ./backend
 COPY scripts ./scripts
+# 代码指纹(push_and_deploy.sh 断言本地/远端一致)
+COPY .deploy_fingerprint /app/.deploy_fingerprint
 
 # baostock 数据目录(登录缓存)
 ENV BAOSTOCK_HOME=/app/data/baostock

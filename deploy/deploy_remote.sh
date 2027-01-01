@@ -23,6 +23,8 @@ VERIFY_ANN_EXPECT=${VERIFY_ANN_EXPECT:-0.101808}
 
 sync_code() {
     echo "==> 打包代码(排除 data/logs/node_modules/.git)"
+    # 代码指纹:写入 git HEAD,远端 cat 断言本地/远端一致(push_and_deploy.sh)
+    git rev-parse HEAD > .deploy_fingerprint
     tar -czf "$TAR" \
         --exclude "data" --exclude "logs" --exclude "node_modules" \
         --exclude "__pycache__" --exclude ".git" --exclude "report" \
