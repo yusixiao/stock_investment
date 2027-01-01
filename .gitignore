@@ -30,3 +30,4 @@ config/system_config.yaml
 .worktrees/
 ui_samples/
 claude-mem-backup.tar.gz
+.deploy_fingerprint
