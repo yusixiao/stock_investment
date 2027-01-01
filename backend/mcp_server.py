@@ -207,18 +207,21 @@ def sweep_backtest(
 
 @mcp.tool()
 def get_sweep_result(task_id: str) -> str:
-    """取参数扫描进度与汇总:status / total / done / best(最优参数组)/
-    results(逐组 params+task_id+annualized_return+sharpe+n_trades)。
+    """取参数扫描进度与汇总:status / progress{current,total,phase}(running
+    时)/ total / done / best(最优参数组)/ results(逐组 params+task_id+
+    annualized_return+sharpe+n_trades,success 时全量)。
 
-    status=running 时只返回已完成的组(增量可见),继续轮询至 success。"""
+    status=running 时轮询 progress.current 看已完成组数。"""
     from services.backtest.task_manager import task_manager
 
     payload = task_manager.get_result(task_id) or {}
+    status = task_manager.get_status(task_id) or {}
     inner = payload.get("result") or {}
     flat = {
         "task_id": task_id,
-        "status": payload.get("status"),
-        "error": payload.get("error"),
+        "status": payload.get("status") or status.get("status"),
+        "error": payload.get("error") or status.get("error"),
+        "progress": status.get("progress"),  # running 时:{current,total,phase}
         **inner,
     }
     return json.dumps(flat, ensure_ascii=False, default=str)
