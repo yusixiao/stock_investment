@@ -95,7 +95,7 @@ async def lifespan(app: FastAPI):
     # SPA catch-all 之前(Mount 子路由仅 /mcp,不匹配时 fall through 到
     # catch-all;lifespan 进入 mcp.session_manager.run() —— mount 子 app 的
     # 自带 lifespan 不会运行)。
-    from mcp.types import TransportSecuritySettings
+    from mcp.server.transport_security import TransportSecuritySettings
     from backend.mcp_server import mcp as mcp_server
 
     # DNS rebinding 保护:mcp 2.x 默认仅 localhost,外网域名访问返回 421。
