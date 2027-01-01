@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
+import pathlib
 
 import pytest
 
@@ -93,6 +94,13 @@ def test_sweep_rejects_empty_and_oversized_grid(manager):
         submit_sweep(spec, [], task_manager=manager)
     with pytest.raises(ValueError, match="too large"):
         submit_sweep(spec, [{"ann": 0.1}] * 31, task_manager=manager)
+
+
+def test_sweep_rejects_stream_deploy(manager, monkeypatch):
+    """资源守卫:stream 部署下 sweep 必须拒绝(2026-12-31 两次挂死复盘)。"""
+    monkeypatch.setattr(execution, "DEPLOY", type("D", (), {"mode": "stream"}))
+    with pytest.raises(RuntimeError, match="stream"):
+        submit_sweep(_spec(pathlib.Path("/tmp")), [{"ann": 0.1}], task_manager=manager)
 
 
 def test_sweep_runs_grid_and_ranks_by_ann(manager, tmp_path, monkeypatch):

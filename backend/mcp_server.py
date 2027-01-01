@@ -182,12 +182,14 @@ def sweep_backtest(
 ) -> str:
     """参数扫描:同一策略/窗口批量跑 N 组参数(串行,最多 30 组),按年化排序汇总。
 
+    ⚠️ stream 部署(小内存机器)不可用:调用会返回错误,请改用 run_backtest
+    单组迭代。仅 resident 部署(大内存机器)可用。
+
     参数搜索的正确用法:先 run_backtest 摸底 → 用 param_grid 有假设地扫参数 →
     **换窗口复验再下结论**(避免过拟合;单窗口最优参数不可直接采信)。
     返回 JSON 字符串 {"task_id", "status"};结果用 get_sweep_result(task_id)
-    轮询:逐组 {params, task_id, status, annualized_return, ...} + best。
-
-    2C 部署每组约 12~15 分钟,30 组 ≈ 6~7.5 小时;建议 grid 从粗到细。"""
+    轮询(running 态看 progress.current):逐组 {params, task_id, status,
+    annualized_return, ...} + best。"""
     from services.backtest.execution import ExecutionSpec, submit_sweep
     from services.backtest.task_manager import task_manager
 

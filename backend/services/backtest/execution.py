@@ -311,6 +311,15 @@ def submit_sweep(
         raise ValueError("param_grid must be a non-empty list of param dicts")
     if len(param_grid) > 30:
         raise ValueError(f"param_grid too large ({len(param_grid)}); max 30 per sweep")
+    # 资源守卫(2026-12-31 两次挂死复盘):sweep 走 resident 常驻装配路径,
+    # stream 部署(共享 2C/3.6G 机器)跑 sweep 会把宿主拖垮 —— 诚实拒绝
+    # 优于挂机器;Agent 应改用 run_backtest 单组迭代。
+    if DEPLOY.mode == "stream":
+        raise RuntimeError(
+            "sweep 在 stream 部署(DSA_BUNDLE_MODE=stream,小内存机器)下不可用:"
+            "sweep 走 resident 常驻装配路径会挤爆宿主。请改用 run_backtest "
+            "单组迭代,或在大内存 resident 部署上使用 sweep。"
+        )
 
     manager = task_manager or globals()["task_manager"]
     sweep_id = manager.create_task(
