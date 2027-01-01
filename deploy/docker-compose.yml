@@ -16,8 +16,9 @@ services:
     container_name: stockinv-backend
     restart: unless-stopped
     ports:
-      # 仅绑定回环,外部访问方式(安全组放行 / ssh 隧道)由运维决定
-      - "127.0.0.1:8100:8000"
+      # 绑定 docker bridge(Caddy 网关容器经 172.17.0.1 反代到本服务;
+      # 宿主防火墙/安全组控制外网直达 —— 外网唯一入口走 Caddy /stockinv)
+      - "172.17.0.1:8100:8000"
     environment:
       # ---- 周线引擎模式(feat/weekly-engine)----
       DSA_BUNDLE_GRANULARITY: "weekly"
