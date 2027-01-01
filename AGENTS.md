@@ -87,6 +87,16 @@
   回测,资源画像安全)或本地跑。
 - 长任务(数据拉取/批量同步)在容器内 `nohup` 后台执行,轮询取结果。
 
+### MCP 外网接入(2026-12-31 方案 A 已上线)
+
+- 公网端点:`https://43.134.123.53.sslip.io/stockinv/mcp`(Caddy 网关反代 → stockinv)
+- 认证:Bearer token,值 = 网关 `TG_PROXY_TOKEN`(同一 token 双层校验:Caddy 401
+  + backend STOCKINV_MCP_TOKEN 401);token 存于远端 `~/stockinv/.env`(不落仓库)
+- backend 侧中间件:`main.py MCPBearerAuthMiddleware`(纯 ASGI;token 未配置时
+  /mcp 仅限回环);mcp 2.x DNS rebinding 白名单经 env `STOCKINV_MCP_ALLOWED_HOSTS`
+- ⚠️ 踩坑:Mount 前缀剥离(官方模式 mount("/"))、rebinding 白名单需裸域+带端口
+  两种形态、compose env 注入须 shell export(远端 .env 带换行导致变量替换失败)
+
 ## 🚨 TODO LIST 规范
 
 任务清单完全由 `todowrite` 工具驱动。规则:①任务开头就建清单 ②每完成一项
